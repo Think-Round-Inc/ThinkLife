@@ -26,6 +26,8 @@ from ..lifecycle import managed_provider, managed_data_source, DEFAULT_TOOL_TIME
 from ..resilience import run_tool_with_retry
 from config import settings
 from ..guardrails.policy_validator import PolicyValidator
+from ..guardrails.rbac import get_rbac_manager
+from ..guardrails.security_manager import SecurityManager
 from evaluation import start_span, update_current_span, update_current_generation, score_current_trace, CostEstimator
 
 def _extract_usage_details(metadata: Dict[str, Any]) -> Optional[Dict[str, int]]:
@@ -80,10 +82,12 @@ class WorkflowState(TypedDict):
 class WorkflowEngine:
     """LangGraph-based workflow orchestrator"""
     
-    def __init__(self):
+    def __init__(self, security_manager: Optional[SecurityManager] = None):
         self.executions: Dict[str, Dict[str, Any]] = {}
         self._initialized = False
         self.graph = None
+        self.rbac_manager = get_rbac_manager()
+        self.security_manager = security_manager
 
         self._executions_lock = asyncio.Lock()
         self._max_tracked_executions = 500
@@ -166,6 +170,90 @@ class WorkflowEngine:
             logger.warning("LangGraph not available, using fallback execution")
             self.graph = None
     
+    def _get_security_manager(self) -> SecurityManager:
+        """Reuse configured guardrails or initialize them on demand."""
+        if self.security_manager is None:
+            self.security_manager = SecurityManager()
+        return self.security_manager
+
+    async def _redact_output_content(self, content: str) -> str:
+        """Redact private PII while preserving approved public resources."""
+        if not isinstance(content, str):
+            raise ValueError("Invalid output content")
+
+        try:
+            redaction = await asyncio.to_thread(
+                self._get_security_manager().redact_sensitive_data,
+                content,
+                is_output=True,
+            )
+            safe_content = redaction["content"]
+
+            if not isinstance(safe_content, str):
+                raise ValueError("Invalid output redaction result")
+
+            if content.strip() and not safe_content.strip():
+                raise ValueError("Empty output redaction result")
+
+            return safe_content
+
+        except Exception:
+            logger.error("Output PII protection failed")
+            raise RuntimeError("Output PII protection failed") from None
+
+    def _authorize_tool(self, tool_name, request):
+        """Enforce RBAC before a tool can be instantiated or executed."""
+        try:
+            user_context = request.user_context
+            user_id = getattr(user_context, "user_id", "unknown")
+            authenticated = getattr(
+                user_context, "is_authenticated", False
+            ) is True
+
+            roles = getattr(user_context, "roles", [])
+
+            if (
+                not authenticated
+                or not isinstance(roles, (list, tuple))
+                or not all(
+                    isinstance(role, str) and role.strip()
+                    for role in roles
+                )
+            ):
+                roles = []
+            else:
+                roles = list(roles)
+
+            authorization = self.rbac_manager.is_tool_allowed(
+                roles, tool_name
+            )
+
+            allowed = (
+                authenticated
+                and authorization.get("allowed") is True
+            )
+
+            reason = authorization.get(
+                "reason", "Authorization denied"
+            )
+
+            if not authenticated:
+                reason = "Authentication required"
+
+            self.rbac_manager.log_authorization_event(
+                user_id=user_id,
+                roles=roles,
+                tool_name=tool_name,
+                allowed=allowed,
+                reason=reason,
+            )
+
+            return allowed
+
+        except Exception:
+            logger.error("Tool authorization failed; access denied")
+            return False
+
     @observe(name="workflow_execute_plan")
     async def execute_plan(
         self,
@@ -210,7 +298,7 @@ class WorkflowEngine:
             else:
                 final_state = await self._execute_sequential(initial_state)
             
-            await self._record_execution(execution_id, final_state)
+
             
             # Determine outcome
             final_content = final_state.get("final_content")
@@ -222,6 +310,16 @@ class WorkflowEngine:
                     final_content = "No response generated"
                     logger.warning(f"[{execution_id}] No final content produced")
             
+            # Prevent internal failure details from becoming public content.
+            if (
+                final_state["status"] == "failed"
+                or (
+                    isinstance(final_content, str)
+                    and final_content.startswith(("Error:", "Error calling provider:"))
+                )
+            ):
+                final_content = "No response generated"
+
             # Success check logic
             llm_success = False
             if final_state.get("llm_response") and isinstance(final_state["llm_response"], dict):
@@ -238,7 +336,10 @@ class WorkflowEngine:
                 "confidence": final_state.get("confidence_score", 0.0),
                 "metadata": {
                     "execution_steps": final_state["execution_steps"],
-                    "errors": final_state["errors"],
+                    "errors": [
+                        "Workflow processing issue"
+                        for _ in final_state["errors"]
+                    ],
                     "duration_seconds": (final_state["end_time"] or time.time()) - final_state["start_time"],
                     "confidence_score": final_state.get("confidence_score", 0.0),
                     "validation_attempts": final_state.get("validation_attempts", 0),
@@ -252,17 +353,53 @@ class WorkflowEngine:
                 result, {"retrieved_context": self._format_data_source_context(final_state)}
             ))
             result.pop("_guardrails_report", None)  # dataclass, not JSON serializable
+
+            # Apply output PII protection after existing policy validation.
+            validated_content = result["content"]
+            safe_content = await self._redact_output_content(validated_content)
+
+            if safe_content != validated_content:
+                final_report = PolicyValidator().validate(
+                    safe_content,
+                    {"retrieved_context": self._format_data_source_context(final_state)},
+                )
+
+                if not final_report.is_safe:
+                    raise RuntimeError("Redacted output failed final policy validation")
+
+            result["content"] = safe_content
+
+            # Record the protected response rather than the raw final content.
+            final_state["final_content"] = safe_content
+            await self._record_execution(execution_id, final_state)
             return result
             
-        except Exception as e:
-            logger.exception(f"Workflow execution failed for {execution_id}")
+        except Exception:
+            logger.error("Workflow execution failed for %s", execution_id)
             return {
                 "success": False,
-                "content": f"Workflow execution failed: {str(e)}",
+                "content": self._validated_exception_fallback(),
                 "execution_id": execution_id,
                 "status": "failed",
-                "metadata": {"error": str(e)}
+                "metadata": {"error": "Workflow execution failed"}
             }
+
+    def _validated_exception_fallback(self) -> str:
+        """Validate the fixed workflow exception response."""
+        message = "I am unable to provide a response right now. Please try again."
+
+        try:
+            report = PolicyValidator().validate(message)
+            safe_message = report.final_output
+
+            if not isinstance(safe_message, str) or not safe_message.strip():
+                raise ValueError("Invalid exception fallback content")
+
+            return safe_message
+
+        except Exception:
+            logger.warning("Workflow exception fallback validation failed")
+            return "I'm unable to respond safely right now. Please try again later."
 
     async def stream_execution(self, specs: Any, request: Any) -> AsyncGenerator[str, None]:
         """
@@ -342,12 +479,37 @@ class WorkflowEngine:
                 {"retrieved_context": self._format_data_source_context(state)},
             )
             chunks = full_content_parts if report.is_safe else [report.final_output]
+
+            # Protect the complete response before yielding any content.
+            validated_content = "".join(chunks)
+            safe_content = await self._redact_output_content(validated_content)
+
+            if safe_content != validated_content:
+                final_report = PolicyValidator().validate(
+                    safe_content,
+                    {"retrieved_context": self._format_data_source_context(state)},
+                )
+
+                if not final_report.is_safe:
+                    raise RuntimeError("Redacted output failed final policy validation")
+
+                chunks = [safe_content]
+
             for chunk in chunks:
                 if chunk:
                     delivered.append(chunk)
                     yield chunk
 
             state["status"] = "completed"
+
+        except Exception:
+            logger.error("Streaming execution failed for %s", execution_id)
+            state["status"] = "failed"
+            state["errors"].append("Streaming execution failed")
+            if not delivered:
+                fallback = self._validated_exception_fallback()
+                delivered.append(fallback)
+                yield fallback
 
         finally:
             state["final_content"] = "".join(delivered)
@@ -361,10 +523,13 @@ class WorkflowEngine:
     async def _execute_graph(self, initial_state: WorkflowState) -> WorkflowState:
         try:
             return await self.graph.ainvoke(initial_state)
-        except Exception as e:
-            logger.exception("Graph execution error")
+        except Exception:
+            logger.error("Graph execution failed")
             initial_state["status"] = "failed"
-            initial_state["errors"].append(f"Graph error: {str(e)}")
+            initial_state["errors"].append("Graph execution failed")
+            initial_state["messages"] = []
+            initial_state["llm_response"] = None
+            initial_state["final_content"] = None
             initial_state["end_time"] = time.time()
             return initial_state
     
@@ -394,10 +559,13 @@ class WorkflowEngine:
             
             state = await self._finalize_node(state)
             
-        except Exception as e:
-            logger.exception("Sequential execution error")
+        except Exception:
+            logger.error("Sequential execution failed")
             state["status"] = "failed"
-            state["errors"].append(str(e))
+            state["errors"].append("Sequential execution failed")
+            state["messages"] = []
+            state["llm_response"] = None
+            state["final_content"] = None
             state["end_time"] = time.time()
         
         return state
@@ -502,6 +670,15 @@ class WorkflowEngine:
         """
         Run a single tool and return its result dict. 
         """
+        if not self._authorize_tool(
+            tool_spec.name, state.get("request")
+        ):
+            return {
+                "tool": tool_spec.name,
+                "status": "denied",
+                "error": "Access denied by RBAC",
+            }
+
         from ..tools import get_tool_registry, create_tool
         registry = get_tool_registry()
 
@@ -602,9 +779,24 @@ class WorkflowEngine:
                 if sys_prompt:
                     messages.append({"role": "system", "content": sys_prompt})
                 
-                # History
+                # History - redact sensitive data before provider use
                 for msg in msg_context.get("conversation_history", []):
-                    messages.append({"role": msg.get("role", "user"), "content": msg.get("content", "")})
+                    history_content = msg.get("content", "")
+                    if not isinstance(history_content, str):
+                        raise ValueError("Invalid conversation history content")
+
+                    redaction = await asyncio.to_thread(
+                        self._get_security_manager().redact_sensitive_data,
+                        history_content,
+                    )
+                    safe_content = redaction["content"]
+                    if not isinstance(safe_content, str):
+                        raise ValueError("Invalid history redaction result")
+
+                    messages.append({
+                        "role": msg.get("role", "user"),
+                        "content": safe_content,
+                    })
                 
                 # Context injection
                 self._inject_context_messages(messages, state)
@@ -612,7 +804,7 @@ class WorkflowEngine:
                 # Current message
                 messages.append({
                     "role": "user", 
-                    "content": msg_context.get("current_message") or request.message
+                    "content": request.message
                 })
             else:
                 # Generic build
@@ -648,12 +840,11 @@ Please generate a better, more helpful, and complete response that addresses the
             
             state["messages"] = messages
             
-        except Exception as e:
-            logger.exception("Build messages node error")
-            state["errors"].append(str(e))
-            # Fallback
-            if not state.get("messages"):
-                state["messages"] = [{"role": "user", "content": state["request"].message or "Hello"}]
+        except Exception:
+            logger.error("Secure message building failed")
+            state["errors"].append("Secure message building failed")
+            state["messages"] = []
+            raise RuntimeError("Secure message building failed") from None
         
         return state
     

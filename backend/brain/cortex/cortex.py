@@ -21,6 +21,7 @@ from ..data_sources import get_data_source_registry
 from ..tools import get_tool_registry
 from ..providers import get_provider_registry
 from ..guardrails import SecurityManager
+from ..guardrails.policy_validator import PolicyValidator
 from background import get_background_queue
 from evaluation import (
     get_evaluation_manager, CostEstimator, LatencyEstimator, get_latency_statistics,
@@ -232,27 +233,58 @@ class CortexFlow:
                     agent_specs.provider.model
                 )
                 if not is_valid:
-                    raise ValueError(f"Provider validation failed: {', '.join(errors)}")
+                    raise ValueError("Provider validation failed")
 
             for tool in agent_specs.tools:
                 if tool.enabled and not self.tool_registry.check_tool_available(tool.name):
-                    raise ValueError(f"Tool '{tool.name}' not available")
+                    raise ValueError("A required tool is unavailable")
 
             for ds in agent_specs.data_sources:
                 if ds.enabled and str(ds.source_type) == "vector_db":
                     if not self.data_source_registry.check_data_source_available("vector_db"):
-                        raise ValueError("Data source 'vector_db' not available")
+                        raise ValueError("A required data source is unavailable")
 
             from dataclasses import asdict
             ctx_dict = asdict(request.user_context) if hasattr(request.user_context, '__dataclass_fields__') else dict(request.user_context)
-            token = ctx_dict.get("token") or (request.metadata.dict().get("token") if request.metadata else None)
+            token = ctx_dict.get("token")
 
             auth_result = await self.security_manager.validate_user(ctx_dict, token=token)
             if not auth_result["valid"]:
-                raise PermissionError(f"Authentication failed: {auth_result.get('error')}")
+                raise PermissionError("Authentication failed")
+
+            # Apply validated authentication context in every execution path.
+            validated_context = auth_result["user_context"]
+
+            request.user_context.user_id = validated_context["user_id"]
+            request.user_context.session_id = validated_context["session_id"]
+            request.user_context.is_authenticated = (
+                validated_context.get("is_authenticated") is True
+            )
+
+            roles = validated_context.get("roles", [])
+            request.user_context.roles = (
+                list(roles)
+                if request.user_context.is_authenticated
+                and isinstance(roles, (list, tuple))
+                and all(
+                    isinstance(role, str) and role.strip()
+                    for role in roles
+                )
+                else []
+            )
+
+            request.user_context.permissions = (
+                validated_context.get("permissions", [])
+                if request.user_context.is_authenticated
+                else []
+            )
+
+            ctx_dict = asdict(request.user_context)
 
             if not self.security_manager.check_rate_limit(request.user_context.user_id, ctx_dict):
                 raise PermissionError("Rate limit exceeded")
+
+            self._apply_input_guardrails(request)
 
             async for chunk in self.workflow_engine.stream_execution(agent_specs, request):
                 yield chunk
@@ -307,30 +339,67 @@ class CortexFlow:
                     agent_specs.provider.model
                 )
                 if not is_valid:
-                    return self._create_error_response(f"Provider validation failed: {', '.join(errors)}", start_time)
+                    return self._create_error_response("Provider validation failed", start_time)
             
             for tool in agent_specs.tools:
                 if tool.enabled and not self.tool_registry.check_tool_available(tool.name):
-                    return self._create_error_response(f"Tool '{tool.name}' not available", start_time)
+                    return self._create_error_response("A required tool is unavailable", start_time)
             
             for ds in agent_specs.data_sources:
                 if ds.enabled and str(ds.source_type) == "vector_db":
                     if not self.data_source_registry.check_data_source_available("vector_db"):
-                        return self._create_error_response("Data source 'vector_db' not available", start_time)
+                        return self._create_error_response("A required data source is unavailable", start_time)
             
             # 2. Guardrails
             # Convert context safely
             from dataclasses import asdict
             ctx_dict = asdict(request.user_context) if hasattr(request.user_context, '__dataclass_fields__') else dict(request.user_context)
-            token = ctx_dict.get("token") or (request.metadata.dict().get("token") if request.metadata else None)
+            token = ctx_dict.get("token")
             
             auth_result = await self.security_manager.validate_user(ctx_dict, token=token)
             if not auth_result["valid"]:
-                return self._create_error_response(f"Authentication failed: {auth_result.get('error')}", start_time)
+                return self._create_error_response("Authentication failed", start_time)
             
+            # Apply validated authentication context in every execution path.
+            validated_context = auth_result["user_context"]
+
+            request.user_context.user_id = validated_context["user_id"]
+            request.user_context.session_id = validated_context["session_id"]
+            request.user_context.is_authenticated = (
+                validated_context.get("is_authenticated") is True
+            )
+
+            roles = validated_context.get("roles", [])
+            request.user_context.roles = (
+                list(roles)
+                if request.user_context.is_authenticated
+                and isinstance(roles, (list, tuple))
+                and all(
+                    isinstance(role, str) and role.strip()
+                    for role in roles
+                )
+                else []
+            )
+
+            request.user_context.permissions = (
+                validated_context.get("permissions", [])
+                if request.user_context.is_authenticated
+                else []
+            )
+
+            ctx_dict = asdict(request.user_context)
+
             if not self.security_manager.check_rate_limit(request.user_context.user_id, ctx_dict):
                 return self._create_error_response("Rate limit exceeded", start_time)
             
+            try:
+                self._apply_input_guardrails(request)
+            except ValueError:
+                return self._create_error_response(
+                    "Message could not be processed safely",
+                    start_time
+                )
+
             # 3. Planning
             strategy = agent_specs.processing.execution_strategy if agent_specs.processing else "direct"
             
@@ -343,7 +412,7 @@ class CortexFlow:
                 if not validation["valid"]:
                     logger.error(f"Reasoning validation failed: {validation['issues']}")
                     return self._create_error_response(
-                        f"Reasoning validation failed: {'; '.join(validation['issues'])}",
+                        "Reasoning validation failed",
                         start_time
                     )
                 
@@ -371,7 +440,7 @@ class CortexFlow:
 
         except Exception as e:
             logger.exception("Error processing agent request")
-            return self._create_error_response(f"Internal error: {str(e)}", start_time)
+            return self._create_error_response("An internal error occurred. Please try again.", start_time)
 
     async def _record_latency_evaluation(self, start_time: float, end_time: float, request: BrainRequest) -> None:
         """Feed real request latency into the existing LatencyEvaluator so its rolling
@@ -388,11 +457,22 @@ class CortexFlow:
             logger.debug(f"Latency evaluation recording failed (non-fatal): {e}")
 
     def _create_error_response(self, message: str, start_time: float) -> Dict[str, Any]:
-        """Helper to create consistent error responses"""
+        """Create consistent, policy-protected error responses."""
+        try:
+            report = PolicyValidator().validate(message)
+            safe_message = report.final_output
+
+            if not isinstance(safe_message, str) or not safe_message.strip():
+                raise ValueError("Invalid error response content")
+
+        except Exception:
+            logger.warning("Error response policy validation failed")
+            safe_message = "I'm unable to respond safely right now. Please try again later."
+
         return {
             "success": False,
-            "content": message,
-            "metadata": {"error": message},
+            "content": safe_message,
+            "metadata": {"error": safe_message},
             "processing_time": time.time() - start_time
         }
 
@@ -628,6 +708,116 @@ class CortexFlow:
     ) -> Dict[str, Any]:
         return await self.execute_plan(plan, request, None)
     
+    def _safe_api_metadata(self, agent_metadata):
+        """Preserve approved public metadata without exposing raw internals."""
+        import math
+        from datetime import datetime
+
+        safe_metadata = {}
+
+        if not isinstance(agent_metadata, dict):
+            return safe_metadata
+
+        def safe_number(value):
+            try:
+                return (
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(value)
+                )
+            except (ValueError, OverflowError):
+                return False
+
+        for key in (
+            "confidence_score",
+            "duration_seconds",
+            "estimated_cost",
+            "estimated_latency",
+            "validation_attempts",
+            "actual_cost_usd",
+        ):
+            value = agent_metadata.get(key)
+            if safe_number(value):
+                safe_metadata[key] = value
+
+        if (
+            "actual_cost_usd" in agent_metadata
+            and agent_metadata["actual_cost_usd"] is None
+        ):
+            safe_metadata["actual_cost_usd"] = None
+
+        latency = agent_metadata.get("latency_ms")
+        if isinstance(latency, dict):
+            safe_metadata["latency_ms"] = {
+                key: value
+                for key, value in latency.items()
+                if isinstance(key, str)
+                and key.isidentifier()
+                and len(key) <= 80
+                and safe_number(value)
+            }
+
+        plan = agent_metadata.get("execution_plan")
+        if isinstance(plan, dict):
+            safe_plan = {}
+
+            if isinstance(plan.get("reasoning_applied"), bool):
+                safe_plan["reasoning_applied"] = plan["reasoning_applied"]
+
+            for key in (
+                "confidence",
+                "estimated_cost",
+                "estimated_latency",
+            ):
+                if safe_number(plan.get(key)):
+                    safe_plan[key] = plan[key]
+
+            planned_at = plan.get("planned_at")
+            if isinstance(planned_at, str):
+                try:
+                    datetime.fromisoformat(planned_at)
+                    safe_plan["planned_at"] = planned_at
+                except ValueError:
+                    pass
+
+            safe_metadata["execution_plan"] = safe_plan
+
+        guardrails = agent_metadata.get("guardrails")
+        if isinstance(guardrails, dict):
+            safe_guardrails = {}
+
+            for key in ("is_safe", "fallback_used"):
+                if isinstance(guardrails.get(key), bool):
+                    safe_guardrails[key] = guardrails[key]
+
+            failed = guardrails.get("failed_policies")
+            if isinstance(failed, list):
+                safe_guardrails["failed_policies"] = [
+                    name for name in failed
+                    if isinstance(name, str)
+                    and name.isidentifier()
+                    and len(name) <= 100
+                ]
+
+            if guardrails.get("schema_errors"):
+                safe_guardrails["schema_errors"] = [
+                    "Response schema validation failed"
+                ]
+
+            safe_metadata["guardrails"] = safe_guardrails
+
+        if isinstance(agent_metadata.get("errors"), list):
+            safe_metadata["errors"] = [
+                "Workflow processing issue"
+                for _ in agent_metadata["errors"]
+            ]
+
+        moderation = agent_metadata.get("output_moderation")
+        if moderation in ("passed", "blocked"):
+            safe_metadata["output_moderation"] = moderation
+
+        return safe_metadata
+
     async def process_request(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """
         Generic entry point for the raw-dict app API (POST /api/brain and its
@@ -655,7 +845,20 @@ class CortexFlow:
             user_context=UserContext(
                 user_id=user_id,
                 session_id=session_id,
-                is_authenticated=bool(user_context_data.get("is_authenticated", False)),
+                is_authenticated=(
+                    user_context_data.get("is_authenticated") is True
+                ),
+                roles=(
+                    list(user_context_data["roles"])
+                    if user_context_data.get("is_authenticated") is True
+                    and isinstance(user_context_data.get("roles"), (list, tuple))
+                    and all(
+                        isinstance(role, str) and role.strip()
+                        for role in user_context_data["roles"]
+                    )
+                    else []
+                ),
+                token=user_context_data.get("token"),
             ),
         )
 
@@ -672,6 +875,17 @@ class CortexFlow:
 
         result = await self.process_agent_request(agent_specs, request)
 
+        raw_metadata = result.get("metadata")
+        public_metadata = self._safe_api_metadata(raw_metadata)
+
+        public_error = None
+        if (
+            isinstance(raw_metadata, dict)
+            and raw_metadata.get("error")
+        ):
+            public_error = "Unable to process the request safely."
+            public_metadata["error"] = public_error
+
         return {
             "success": result.get("success", False),
             "message": result.get("content"),
@@ -679,8 +893,8 @@ class CortexFlow:
                 "execution_id": result.get("execution_id"),
                 "confidence": result.get("confidence"),
             },
-            "error": (result.get("metadata") or {}).get("error"),
-            "metadata": result.get("metadata"),
+            "error": public_error,
+            "metadata": public_metadata,
             "timestamp": datetime.now().isoformat(),
         }
 
@@ -750,6 +964,38 @@ class CortexFlow:
         analytics["uptime_seconds"] = (datetime.now() - self.start_time).total_seconds()
         analytics["latency_statistics"] = get_latency_statistics()
         return analytics
+
+
+    def _apply_input_guardrails(self, request: BrainRequest) -> None:
+        sanitized_message = self.security_manager.sanitize_input(
+            request.message
+        )
+
+        if not sanitized_message:
+            raise ValueError("Message is empty after sanitization")
+
+        redaction_result = self.security_manager.redact_sensitive_data(
+            sanitized_message
+        )
+
+        redacted_message = redaction_result["content"]
+
+        if not isinstance(redacted_message, str) or not redacted_message.strip():
+            raise ValueError("Invalid message after redaction")
+
+        content_check = self.security_manager.filter_content(
+            redacted_message
+        )
+
+        if not content_check["safe"]:
+            raise ValueError("Message blocked by content filter")
+
+        safe_message = content_check["content"]
+
+        if not isinstance(safe_message, str) or not safe_message.strip():
+            raise ValueError("Invalid message after content filtering")
+
+        request.message = safe_message
 
     async def shutdown(self):
         logger.info("Shutting down CortexFlow...")

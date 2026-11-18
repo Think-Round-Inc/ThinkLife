@@ -27,19 +27,19 @@ class UserSession:
     status: str = "active"
     token_state: Optional[str] = None
     user_info: Dict[str, Any] = field(default_factory=dict)
-    
+
     def is_active(self) -> bool:
         return self.status == "active" and self.logout_time is None
-    
+
     def end_session(self):
         self.status = "ended"
         self.logout_time = datetime.now()
         logger.info(f"Session {self.session_id} ended user={self.user_id}")
-    
+
     def update_activity(self):
         if self.is_active():
             self.last_activity = datetime.now()
-    
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "session_id": self.session_id,
@@ -58,23 +58,23 @@ class SessionManager:
         self.keycloak_url = settings.keycloak_url
         self.keycloak_realm = settings.keycloak_realm
         self.keycloak_client_id = settings.keycloak_client_id
-        
+
         self.sessions: Dict[str, UserSession] = {}
         self.user_sessions: Dict[str, list] = {}
         self.token_to_session: Dict[str, str] = {}
-        
+
         self.public_key_cache = {}
         self.public_key_cache_expiry = {}
-        
+
         logger.info("SessionManager initialized")
-    
+
     def _get_default_config(self) -> Dict[str, Any]:
         return {
             "token_validation": {"enabled": True, "verify_signature": True},
             "session_timeout": {"enabled": True, "max_hours": 24},
             "user_context": {"include_roles": True, "include_email": True, "include_profile": True}
         }
-    
+
     async def _get_public_key(self) -> Optional[str]:
         """
         Fetch (and cache) the Keycloak realm's public key.
@@ -96,11 +96,11 @@ class SessionManager:
             if cache_key in self.public_key_cache:
                 if datetime.now() < self.public_key_cache_expiry.get(cache_key, datetime.min):
                     return self.public_key_cache[cache_key]
-            
+
             url = f"{self.keycloak_url}/realms/{self.keycloak_realm}"
             resp = await asyncio.to_thread(requests.get, url, timeout=5)
             resp.raise_for_status()
-            
+
             key = resp.json().get("public_key")
             if key:
                 self.public_key_cache[cache_key] = key
@@ -110,31 +110,38 @@ class SessionManager:
         except Exception:
             logger.warning("Failed to fetch Keycloak public key", exc_info=True)
             return None
-    
+
     async def validate_token(self, token: str) -> Dict[str, Any]:
         if not token: return {"valid": False, "error": "No token"}
-        
+
         try:
             unverified = jwt.decode(token, options={"verify_signature": False})
             issuer = unverified.get("iss")
             expected = f"{self.keycloak_url}/realms/{self.keycloak_realm}"
-            
+
             if issuer != expected:
                 return {"valid": False, "error": f"Invalid issuer: {issuer}"}
-            
+
             key = await self._get_public_key()
             if not key:
-                logger.warning("Verifying without signature (key missing)")
-                decoded = jwt.decode(token, options={"verify_signature": False, "verify_exp": True})
+                logger.error(
+                    "Keycloak public key unavailable. "
+                    "Token validation denied."
+                )
+                return {
+                    "valid": False,
+                    "error": "Unable to verify token signature"
+                }
             else:
                 decoded = jwt.decode(
                     token,
                     f"-----BEGIN PUBLIC KEY-----\n{key}\n-----END PUBLIC KEY-----",
                     algorithms=["RS256"],
                     issuer=expected,
+                    audience="thinklife-backend",
                     options={"verify_exp": True}
                 )
-            
+
             info = {
                 "user_id": decoded.get("sub"),
                 "email": decoded.get("email"),
@@ -143,20 +150,20 @@ class SessionManager:
                 "session_state": decoded.get("session_state")
             }
             return {"valid": True, "user": info}
-            
+
         except Exception as e:
             return {"valid": False, "error": str(e)}
-    
+
     async def create_session(self, token: str, user_info: Optional[Dict] = None) -> Dict[str, Any]:
         if not user_info:
             val = await self.validate_token(token)
             if not val["valid"]: return {"success": False, "error": val["error"]}
             user_info = val["user"]
-        
+
         uid = user_info.get("user_id")
         state = user_info.get("session_state")
         if not uid: return {"success": False, "error": "No user ID"}
-        
+
         # Check existing
         if state and state in self.token_to_session:
             sid = self.token_to_session[state]
@@ -164,20 +171,20 @@ class SessionManager:
             if sess and sess.is_active():
                 sess.update_activity()
                 return {"success": True, "session_id": sid, "user_context": self.create_user_context(user_info, sid)}
-        
+
         # New
         sid = str(uuid.uuid4())
         now = datetime.now()
         session = UserSession(sid, uid, now, now, token_state=state, user_info=user_info)
-        
+
         self.sessions[sid] = session
         if uid not in self.user_sessions: self.user_sessions[uid] = []
         self.user_sessions[uid].append(sid)
         if state: self.token_to_session[state] = sid
-        
+
         logger.info(f"New session {sid} user={uid}")
         return {"success": True, "session_id": sid, "user_context": self.create_user_context(user_info, sid)}
-    
+
     def end_session(self, session_id: str = None, user_id: str = None, token_state: str = None) -> bool:
         if session_id:
             sess = self.sessions.get(session_id)
@@ -192,10 +199,10 @@ class SessionManager:
             for sid in sids: self.end_session(session_id=sid)
             return bool(sids)
         return False
-    
+
     def get_session(self, session_id: str) -> Optional[UserSession]:
         return self.sessions.get(session_id)
-    
+
     async def validate_session(self, token: str = None, user_context: Dict = None) -> Dict[str, Any]:
         if not token and user_context:
             sid = user_context.get("session_id")
@@ -204,15 +211,15 @@ class SessionManager:
                 sess.update_activity()
                 return {"valid": True, "user_context": user_context}
             return {"valid": False, "error": "No valid session"}
-        
+
         if not token: return {"valid": False, "error": "No token"}
-        
+
         val = await self.validate_token(token)
         if not val["valid"]: return {"valid": False, "error": val["error"]}
-        
+
         user_info = val["user"]
         state = user_info.get("session_state")
-        
+
         sid = self.token_to_session.get(state) if state else None
         if not sid or not self.sessions.get(sid, UserSession("", "", datetime.min, datetime.min)).is_active():
             res = await self.create_session(token, user_info)
@@ -221,9 +228,9 @@ class SessionManager:
             ctx = res["user_context"]
         else:
             ctx = self.create_user_context(user_info, sid)
-            
+
         return {"valid": True, "user_context": ctx}
-        
+
     def create_user_context(self, info: Dict, sid: str) -> Dict:
         return {
             "user_id": info.get("user_id", "anonymous"),
@@ -237,11 +244,11 @@ class SessionManager:
 
     def get_user_active_sessions(self, uid: str) -> list:
         return [sid for sid in self.user_sessions.get(uid, []) if self.sessions[sid].is_active()]
-    
+
     def get_user_sessions(self, uid: str, include_ended: bool = False) -> list:
         sids = self.user_sessions.get(uid, [])
         return [self.sessions[sid].to_dict() for sid in sids if sid in self.sessions and (include_ended or self.sessions[sid].is_active())]
-    
+
     def get_session_stats(self) -> Dict:
         active = sum(1 for s in self.sessions.values() if s.is_active())
         return {"total": len(self.sessions), "active": active, "ended": len(self.sessions) - active}
