@@ -110,8 +110,19 @@ pip install -r requirements.txt
 Create a file named `.env` in the `backend/` directory with the following content:
 
 ```env
-# OpenAI Configuration (REQUIRED)
+# --- Which LLM the chatbot (Zoe) uses -------------------------------
+# Pick ONE provider: openai | anthropic | gemini | openrouter  (default: openai)
+LLM_PROVIDER_TYPE=openai
+# Optional. Leave unset to use the provider's default model (see table below).
+# LLM_PROVIDER_MODEL=gpt-4o-mini
+
+# --- API keys: set the key for the provider you selected ------------
 OPENAI_API_KEY=your_openai_api_key_here
+# ANTHROPIC_API_KEY=
+# GEMINI_API_KEY=
+# OPENROUTER_API_KEY=
+
+# OpenAI generation defaults (used when LLM_PROVIDER_TYPE=openai)
 OPENAI_MODEL=gpt-4o-mini
 OPENAI_MAX_TOKENS=2000
 OPENAI_TEMPERATURE=0.7
@@ -126,6 +137,9 @@ DEBUG=True
 # CORS Settings
 CORS_ORIGINS=http://localhost:3000
 ```
+
+> You only need the key for the provider you selected. Nothing else requires
+> an OpenAI key (see "Switching LLM Providers" below).
 
 ### Step 3: Keycloak Setup (Docker)
 
@@ -201,6 +215,33 @@ cd frontend
 npm run dev
 ```
 
+## Switching LLM Providers
+
+The chat model is chosen by two settings in `backend/.env`. Restart the backend after changing them.
+
+| `LLM_PROVIDER_TYPE` | Key to set | Default model (when `LLM_PROVIDER_MODEL` is unset) | Other allowed models |
+|---|---|---|---|
+| `openai` (default) | `OPENAI_API_KEY` | value of `OPENAI_MODEL` (`gpt-4o-mini`) | `gpt-4o`, `gpt-4-turbo`, `gpt-4`, `gpt-3.5-turbo` |
+| `anthropic` | `ANTHROPIC_API_KEY` | see `brain/providers/provider_registry.py` | listed there |
+| `gemini` | `GEMINI_API_KEY` | see `brain/providers/provider_registry.py` | listed there |
+| `openrouter` | `OPENROUTER_API_KEY` | `openrouter/free` | `openai/gpt-4o-mini`, `anthropic/claude-3.5-sonnet`, `meta-llama/llama-3.1-70b-instruct`, `google/gemini-flash-1.5` |
+
+Example: use OpenRouter with Claude 3.5 Sonnet.
+
+```env
+LLM_PROVIDER_TYPE=openrouter
+LLM_PROVIDER_MODEL=anthropic/claude-3.5-sonnet
+OPENROUTER_API_KEY=sk-or-...
+```
+
+Notes:
+- Get an OpenRouter key at https://openrouter.ai/keys. Model names there look like `vendor/model`.
+- The model must belong to the chosen provider. A mismatch (for example `gpt-4o-mini` with `openrouter`) logs a "Startup configuration warning" and requests will fail. In production (`ENVIRONMENT=production`) the backend refuses to start.
+- A missing key for the selected provider gives the same warning. Check the backend log at startup.
+- To allow a new model, add it to `PROVIDER_CONFIGS` in `backend/brain/providers/provider_registry.py`.
+- **Still OpenAI-only:** knowledge-base embeddings (without `OPENAI_API_KEY` search is switched off and Zoe still answers), text-to-speech (switched off without `OPENAI_API_KEY`), the LLM-judge evaluators in `backend/evaluators/` and the separate `faq-bot-rag/` app.
+- The frontend needs no change; it only talks to the backend.
+
 ## Accessing the Application
 
 - **Frontend**: http://localhost:3000
@@ -219,6 +260,10 @@ If ports 3000, 8000, or 8080 are in use:
 - Ensure Docker is running.
 - Check logs: `docker-compose logs -f keycloak`
 - Ensure `NEXT_PUBLIC_KEYCLOAK_URL` in frontend `.env.local` matches the Docker setup.
+
+### Chatbot Not Answering / Wrong Provider
+- Look for `Startup configuration warning` in the backend log: it names a missing key or an invalid `LLM_PROVIDER_TYPE` / `LLM_PROVIDER_MODEL`.
+- Check `GET /health/ready` for per-provider status and circuit-breaker state.
 
 ### Python Issues
 - Ensure you are using the virtual environment (`.venv`).
