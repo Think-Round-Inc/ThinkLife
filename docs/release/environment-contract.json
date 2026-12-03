@@ -4,7 +4,52 @@
       "required": false,
       "type": "string",
       "sources": [
-        "backend/brain/cortex/workflow_engine.py (dynamic key_map)"
+        "backend/brain/cortex/workflow_engine.py (dynamic key_map)",
+        "backend/config/settings.py"
+      ]
+    },
+    "APP_VERSION": {
+      "required": false,
+      "type": "string",
+      "default": "0.7.0",
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "BACKGROUND_QUEUE_MAX_SIZE": {
+      "required": false,
+      "type": "int",
+      "default": "1000",
+      "min": 1,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "BACKGROUND_QUEUE_NUM_WORKERS": {
+      "required": false,
+      "type": "int",
+      "default": "2",
+      "min": 1,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "BACKGROUND_TASK_RETRY_BASE_DELAY_SECONDS": {
+      "required": false,
+      "type": "float",
+      "default": "0.5",
+      "min": 0,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "BACKGROUND_TASK_RETRY_MAX_ATTEMPTS": {
+      "required": false,
+      "type": "int",
+      "default": "2",
+      "min": 1,
+      "sources": [
+        "backend/config/settings.py"
       ]
     },
     "CHROMA_DB_DIR": {
@@ -22,6 +67,34 @@
       ],
       "min": 1
     },
+    "CIRCUIT_BREAKER_FAILURE_THRESHOLD": {
+      "required": false,
+      "type": "int",
+      "default": "5",
+      "min": 1,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS": {
+      "required": false,
+      "type": "float",
+      "default": "30.0",
+      "min": 0,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "CONFIDENCE_THRESHOLD": {
+      "required": false,
+      "type": "float",
+      "default": "0.75",
+      "min": 0,
+      "max": 1,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
     "CONTEXT_TXT_PATH": {
       "required": false,
       "type": "string",
@@ -29,11 +102,27 @@
         "backend/agents/zoe/utils/knowledge_index_builder.py"
       ]
     },
+    "CORS_ALLOW_ORIGINS": {
+      "required": false,
+      "type": "string",
+      "note": "JSON list, e.g. [\"https://example.com\"]",
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
     "EMPATHY_CSV_PATH": {
       "required": false,
       "type": "string",
       "sources": [
         "backend/agents/zoe/utils/knowledge_index_builder.py"
+      ]
+    },
+    "ENVIRONMENT": {
+      "required": false,
+      "type": "string",
+      "default": "development",
+      "sources": [
+        "backend/config/settings.py"
       ]
     },
     "EVAL_JUDGE_MODEL": {
@@ -57,14 +146,16 @@
       "required": false,
       "type": "string",
       "sources": [
-        "backend/brain/cortex/workflow_engine.py (dynamic key_map)"
+        "backend/brain/cortex/workflow_engine.py (dynamic key_map)",
+        "backend/config/settings.py"
       ]
     },
     "KEYCLOAK_CLIENT_ID": {
       "required": false,
       "type": "string",
       "sources": [
-        "backend/brain/guardrails/session_manager.py"
+        "backend/brain/guardrails/session_manager.py",
+        "backend/config/settings.py"
       ],
       "default": "thinklife-frontend"
     },
@@ -72,7 +163,8 @@
       "required": false,
       "type": "string",
       "sources": [
-        "backend/brain/guardrails/session_manager.py"
+        "backend/brain/guardrails/session_manager.py",
+        "backend/config/settings.py"
       ],
       "default": "thinklife"
     },
@@ -80,7 +172,8 @@
       "required": false,
       "type": "url",
       "sources": [
-        "backend/brain/guardrails/session_manager.py"
+        "backend/brain/guardrails/session_manager.py",
+        "backend/config/settings.py"
       ],
       "default": "http://localhost:8080"
     },
@@ -138,6 +231,38 @@
         "backend/evaluation/evaluation_manager.py"
       ]
     },
+    "LLM_PROVIDER_MODEL": {
+      "required": false,
+      "type": "string",
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "LLM_PROVIDER_TYPE": {
+      "required": false,
+      "type": "string",
+      "default": "openai",
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "LOG_LEVEL": {
+      "required": false,
+      "type": "string",
+      "default": "INFO",
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "MAX_CONCURRENT_PROVIDER_CALLS": {
+      "required": false,
+      "type": "int",
+      "default": "10",
+      "min": 1,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
     "MAX_EMPATHY_EXAMPLES": {
       "required": false,
       "type": "int",
@@ -145,6 +270,24 @@
         "backend/agents/zoe/utils/knowledge_index_builder.py"
       ],
       "min": 1
+    },
+    "MAX_REQUEST_BODY_BYTES": {
+      "required": false,
+      "type": "int",
+      "default": "1000000",
+      "min": 1,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "MAX_VALIDATION_ATTEMPTS": {
+      "required": false,
+      "type": "int",
+      "default": "5",
+      "min": 1,
+      "sources": [
+        "backend/config/settings.py"
+      ]
     },
     "OLLAMA_HOST": {
       "required": false,
@@ -165,14 +308,16 @@
         "backend/brain/providers/openai.py",
         "backend/evaluators/base.py",
         "backend/evaluators/runner.py",
-        "backend/main.py"
+        "backend/main.py",
+        "backend/config/settings.py"
       ]
     },
     "OPENAI_MAX_TOKENS": {
       "required": false,
       "type": "int",
       "sources": [
-        "backend/main.py"
+        "backend/main.py",
+        "backend/config/settings.py"
       ],
       "default": "2000",
       "min": 1
@@ -181,7 +326,8 @@
       "required": false,
       "type": "string",
       "sources": [
-        "backend/main.py"
+        "backend/main.py",
+        "backend/config/settings.py"
       ],
       "default": "gpt-4o-mini"
     },
@@ -189,24 +335,88 @@
       "required": false,
       "type": "float",
       "sources": [
-        "backend/main.py"
+        "backend/main.py",
+        "backend/config/settings.py"
       ],
       "default": "0.7",
       "min": 0,
       "max": 2
     },
+    "OPENROUTER_API_KEY": {
+      "required": false,
+      "type": "string",
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "PROVIDER_RETRY_BASE_DELAY_SECONDS": {
+      "required": false,
+      "type": "float",
+      "default": "0.5",
+      "min": 0,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "PROVIDER_RETRY_MAX_ATTEMPTS": {
+      "required": false,
+      "type": "int",
+      "default": "3",
+      "min": 1,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "PROVIDER_RETRY_MAX_DELAY_SECONDS": {
+      "required": false,
+      "type": "float",
+      "default": "8.0",
+      "min": 0,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
     "TAVILY_API_KEY": {
       "required": false,
       "type": "string",
       "sources": [
-        "backend/brain/tools/tavily_search.py"
+        "backend/brain/tools/tavily_search.py",
+        "backend/config/settings.py"
+      ]
+    },
+    "TOOL_RETRY_BASE_DELAY_SECONDS": {
+      "required": false,
+      "type": "float",
+      "default": "0.3",
+      "min": 0,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "TOOL_RETRY_MAX_ATTEMPTS": {
+      "required": false,
+      "type": "int",
+      "default": "2",
+      "min": 1,
+      "sources": [
+        "backend/config/settings.py"
+      ]
+    },
+    "TOOL_RETRY_MAX_DELAY_SECONDS": {
+      "required": false,
+      "type": "float",
+      "default": "2.0",
+      "min": 0,
+      "sources": [
+        "backend/config/settings.py"
       ]
     },
     "ZOE_VECTOR_DB_PATH": {
       "required": false,
       "type": "string",
       "sources": [
-        "backend/plugins/zoe_agent.py"
+        "backend/plugins/zoe_agent.py",
+        "backend/config/settings.py"
       ]
     }
   },

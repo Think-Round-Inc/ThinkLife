@@ -89,7 +89,7 @@ class ManifestTests(unittest.TestCase):
         m = build('test-release','gpt-configured-test','1.2.3')
         self.assertEqual(m['models']['brain_openai_configured'],'gpt-configured-test')
         self.assertEqual(m['backend_root_version'],'1.2.3')
-        self.assertTrue(any(x['model'] == 'gpt-4o-mini' and x['path'] == 'backend/plugins/zoe_agent.py' for x in m['models']['references']))
+        self.assertTrue(any(x['model'] == 'gpt-4o-mini' and x['path'] == 'backend/config/settings.py' for x in m['models']['references']))
         self.assertEqual(len(m['source_commit']),40)
         for name in ('requirements.txt','backend/requirements.txt','faq-bot-rag/requirements.txt','frontend','docker-compose.yml'):
             self.assertIn(name,m['dependencies'])
