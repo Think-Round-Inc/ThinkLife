@@ -1,0 +1,632 @@
+{
+    "backend":  {
+                    "ANTHROPIC_API_KEY":  {
+                                              "required":  false,
+                                              "type":  "string",
+                                              "sources":  [
+                                                              "backend/brain/cortex/workflow_engine.py (dynamic key_map)",
+                                                              "backend/config/settings.py"
+                                                          ]
+                                          },
+                    "APP_VERSION":  {
+                                        "required":  false,
+                                        "type":  "string",
+                                        "default":  "0.7.0",
+                                        "sources":  [
+                                                        "backend/config/settings.py"
+                                                    ]
+                                    },
+                    "BACKGROUND_QUEUE_MAX_SIZE":  {
+                                                      "required":  false,
+                                                      "type":  "int",
+                                                      "default":  "1000",
+                                                      "min":  1,
+                                                      "sources":  [
+                                                                      "backend/config/settings.py"
+                                                                  ]
+                                                  },
+                    "BACKGROUND_QUEUE_NUM_WORKERS":  {
+                                                         "required":  false,
+                                                         "type":  "int",
+                                                         "default":  "2",
+                                                         "min":  1,
+                                                         "sources":  [
+                                                                         "backend/config/settings.py"
+                                                                     ]
+                                                     },
+                    "BACKGROUND_TASK_RETRY_BASE_DELAY_SECONDS":  {
+                                                                     "required":  false,
+                                                                     "type":  "float",
+                                                                     "default":  "0.5",
+                                                                     "min":  0,
+                                                                     "sources":  [
+                                                                                     "backend/config/settings.py"
+                                                                                 ]
+                                                                 },
+                    "BACKGROUND_TASK_RETRY_MAX_ATTEMPTS":  {
+                                                               "required":  false,
+                                                               "type":  "int",
+                                                               "default":  "2",
+                                                               "min":  1,
+                                                               "sources":  [
+                                                                               "backend/config/settings.py"
+                                                                           ]
+                                                           },
+                    "BATCH_INDEX_SIZE":  {
+                                             "sources":  [
+                                                             "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                         ],
+                                             "min":  1,
+                                             "default":  "25",
+                                             "type":  "int",
+                                             "required":  false
+                                         },
+                    "CHROMA_COLLECTION_NAME":  {
+                                                   "sources":  [
+                                                                   "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                               ],
+                                                   "default":  "zoe_knowledge",
+                                                   "note":  "Legacy collection configuration.",
+                                                   "type":  "string",
+                                                   "required":  false
+                                               },
+                    "CHROMA_DB_DIR":  {
+                                          "required":  false,
+                                          "type":  "string",
+                                          "sources":  [
+                                                          "backend/agents/zoe/utils/knowledge_index_builder.py",
+                                                          "backend/brain/data_sources/vector_db.py",
+                                                          "backend/plugins/zoe_agent.py"
+                                                      ],
+                                          "default":  "chroma_db"
+                                      },
+                    "CHUNK_SIZE":  {
+                                       "required":  false,
+                                       "type":  "int",
+                                       "sources":  [
+                                                       "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                   ],
+                                       "min":  1
+                                   },
+                    "CIRCUIT_BREAKER_FAILURE_THRESHOLD":  {
+                                                              "required":  false,
+                                                              "type":  "int",
+                                                              "default":  "5",
+                                                              "min":  1,
+                                                              "sources":  [
+                                                                              "backend/config/settings.py"
+                                                                          ]
+                                                          },
+                    "CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS":  {
+                                                                     "required":  false,
+                                                                     "type":  "float",
+                                                                     "default":  "30.0",
+                                                                     "min":  0,
+                                                                     "sources":  [
+                                                                                     "backend/config/settings.py"
+                                                                                 ]
+                                                                 },
+                    "CONFIDENCE_THRESHOLD":  {
+                                                 "required":  false,
+                                                 "type":  "float",
+                                                 "default":  "0.75",
+                                                 "min":  0,
+                                                 "max":  1,
+                                                 "sources":  [
+                                                                 "backend/config/settings.py"
+                                                             ]
+                                             },
+                    "CONTEXT_TXT_PATH":  {
+                                             "required":  false,
+                                             "type":  "string",
+                                             "sources":  [
+                                                             "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                         ]
+                                         },
+                    "CORS_ALLOW_ORIGINS":  {
+                                               "required":  false,
+                                               "type":  "string",
+                                               "note":  "JSON list, e.g. [\"https://example.com\"]",
+                                               "sources":  [
+                                                               "backend/config/settings.py"
+                                                           ]
+                                           },
+                    "EMBEDDING_MODEL":  {
+                                            "sources":  [
+                                                            "backend/brain/data_sources/embedding_config.py"
+                                                        ],
+                                            "note":  "Optional override. Default model depends on embedding provider.",
+                                            "type":  "string",
+                                            "required":  false
+                                        },
+                    "EMBEDDING_PROVIDER":  {
+                                               "sources":  [
+                                                               "backend/brain/data_sources/embedding_config.py"
+                                                           ],
+                                               "default":  "openrouter",
+                                               "note":  "Supported providers: openrouter, openai, huggingface.",
+                                               "type":  "string",
+                                               "required":  false
+                                           },
+                    "EMPATHY_CSV_PATH":  {
+                                             "required":  false,
+                                             "type":  "string",
+                                             "sources":  [
+                                                             "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                         ]
+                                         },
+                    "ENVIRONMENT":  {
+                                        "required":  false,
+                                        "type":  "string",
+                                        "default":  "development",
+                                        "sources":  [
+                                                        "backend/config/settings.py"
+                                                    ]
+                                    },
+                    "EVAL_JUDGE_MODEL":  {
+                                             "required":  false,
+                                             "type":  "string",
+                                             "sources":  [
+                                                             "backend/evaluators/base.py",
+                                                             "backend/evaluators/runner.py"
+                                                         ]
+                                         },
+                    "EVAL_JUDGE_PROVIDER":  {
+                                                "required":  false,
+                                                "type":  "string",
+                                                "default":  "openai",
+                                                "sources":  [
+                                                                "backend/evaluators/base.py",
+                                                                "backend/evaluators/runner.py"
+                                                            ]
+                                            },
+                    "GEMINI_API_KEY":  {
+                                           "required":  false,
+                                           "type":  "string",
+                                           "sources":  [
+                                                           "backend/brain/cortex/workflow_engine.py (dynamic key_map)",
+                                                           "backend/config/settings.py"
+                                                       ]
+                                       },
+                    "KEYCLOAK_CLIENT_ID":  {
+                                               "required":  false,
+                                               "type":  "string",
+                                               "sources":  [
+                                                               "backend/brain/guardrails/session_manager.py",
+                                                               "backend/config/settings.py"
+                                                           ],
+                                               "default":  "thinklife-frontend"
+                                           },
+                    "KEYCLOAK_REALM":  {
+                                           "required":  false,
+                                           "type":  "string",
+                                           "sources":  [
+                                                           "backend/brain/guardrails/session_manager.py",
+                                                           "backend/config/settings.py"
+                                                       ],
+                                           "default":  "thinklife"
+                                       },
+                    "KEYCLOAK_URL":  {
+                                         "required":  false,
+                                         "type":  "url",
+                                         "sources":  [
+                                                         "backend/brain/guardrails/session_manager.py",
+                                                         "backend/config/settings.py"
+                                                     ],
+                                         "default":  "http://localhost:8080"
+                                     },
+                    "KNOWLEDGE_JSON_PATH":  {
+                                                "required":  false,
+                                                "type":  "string",
+                                                "sources":  [
+                                                                "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                            ]
+                                            },
+                    "LANGFUSE_HOST":  {
+                                          "required":  false,
+                                          "type":  "url",
+                                          "sources":  [
+                                                          "backend/evaluation/evaluation_manager.py"
+                                                      ],
+                                          "default":  "https://us.cloud.langfuse.com"
+                                      },
+                    "LANGFUSE_PUBLIC_KEY":  {
+                                                "required":  false,
+                                                "type":  "string",
+                                                "sources":  [
+                                                                "backend/evaluation/evaluation_manager.py"
+                                                            ]
+                                            },
+                    "LANGFUSE_RELEASE":  {
+                                             "required":  false,
+                                             "type":  "string",
+                                             "sources":  [
+                                                             "backend/evaluation/evaluation_manager.py"
+                                                         ]
+                                         },
+                    "LANGFUSE_SAMPLE_RATE":  {
+                                                 "required":  false,
+                                                 "type":  "float",
+                                                 "default":  "1.0",
+                                                 "min":  0,
+                                                 "max":  1,
+                                                 "sources":  [
+                                                                 "backend/evaluation/evaluation_manager.py"
+                                                             ]
+                                             },
+                    "LANGFUSE_SECRET_KEY":  {
+                                                "required":  false,
+                                                "type":  "string",
+                                                "sources":  [
+                                                                "backend/evaluation/evaluation_manager.py"
+                                                            ]
+                                            },
+                    "LANGFUSE_TRACING_ENABLED":  {
+                                                     "required":  false,
+                                                     "type":  "string",
+                                                     "default":  "false",
+                                                     "sources":  [
+                                                                     "backend/evaluation/evaluation_manager.py"
+                                                                 ]
+                                                 },
+                    "LLM_PROVIDER_MODEL":  {
+                                               "required":  false,
+                                               "type":  "string",
+                                               "sources":  [
+                                                               "backend/config/settings.py"
+                                                           ]
+                                           },
+                    "LLM_PROVIDER_TYPE":  {
+                                              "required":  false,
+                                              "type":  "string",
+                                              "default":  "openai",
+                                              "sources":  [
+                                                              "backend/config/settings.py"
+                                                          ]
+                                          },
+                    "LOG_LEVEL":  {
+                                      "required":  false,
+                                      "type":  "string",
+                                      "default":  "INFO",
+                                      "sources":  [
+                                                      "backend/config/settings.py"
+                                                  ]
+                                  },
+                    "MAX_CONCURRENT_PROVIDER_CALLS":  {
+                                                          "required":  false,
+                                                          "type":  "int",
+                                                          "default":  "10",
+                                                          "min":  1,
+                                                          "sources":  [
+                                                                          "backend/config/settings.py"
+                                                                      ]
+                                                      },
+                    "MAX_EMPATHY_EXAMPLES":  {
+                                                 "required":  false,
+                                                 "type":  "int",
+                                                 "sources":  [
+                                                                 "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                             ],
+                                                 "min":  1,
+                                                 "default":  "500"
+                                             },
+                    "MAX_REQUEST_BODY_BYTES":  {
+                                                   "required":  false,
+                                                   "type":  "int",
+                                                   "default":  "1000000",
+                                                   "min":  1,
+                                                   "sources":  [
+                                                                   "backend/config/settings.py"
+                                                               ]
+                                               },
+                    "MAX_VALIDATION_ATTEMPTS":  {
+                                                    "required":  false,
+                                                    "type":  "int",
+                                                    "default":  "5",
+                                                    "min":  1,
+                                                    "sources":  [
+                                                                    "backend/config/settings.py"
+                                                                ]
+                                                },
+                    "OLLAMA_HOST":  {
+                                        "required":  false,
+                                        "type":  "url",
+                                        "default":  "http://localhost:11434",
+                                        "sources":  [
+                                                        "backend/evaluators/base.py",
+                                                        "backend/evaluators/runner.py"
+                                                    ]
+                                    },
+                    "OPENAI_API_KEY":  {
+                                           "required":  true,
+                                           "type":  "string",
+                                           "sources":  [
+                                                           "backend/agents/zoe/tts_service.py",
+                                                           "backend/brain/providers/openai.py",
+                                                           "backend/evaluators/base.py",
+                                                           "backend/evaluators/runner.py",
+                                                           "backend/main.py",
+                                                           "backend/config/settings.py",
+                                                           "backend/brain/data_sources/embedding_config.py"
+                                                       ]
+                                       },
+                    "OPENAI_MAX_TOKENS":  {
+                                              "required":  false,
+                                              "type":  "int",
+                                              "sources":  [
+                                                              "backend/main.py",
+                                                              "backend/config/settings.py"
+                                                          ],
+                                              "default":  "2000",
+                                              "min":  1
+                                          },
+                    "OPENAI_MODEL":  {
+                                         "required":  false,
+                                         "type":  "string",
+                                         "sources":  [
+                                                         "backend/main.py",
+                                                         "backend/config/settings.py"
+                                                     ],
+                                         "default":  "gpt-4o-mini"
+                                     },
+                    "OPENAI_TEMPERATURE":  {
+                                               "required":  false,
+                                               "type":  "float",
+                                               "sources":  [
+                                                               "backend/main.py",
+                                                               "backend/config/settings.py"
+                                                           ],
+                                               "default":  "0.7",
+                                               "min":  0,
+                                               "max":  2
+                                           },
+                    "OPENROUTER_API_KEY":  {
+                                               "required":  false,
+                                               "type":  "string",
+                                               "sources":  [
+                                                               "backend/config/settings.py",
+                                                               "backend/brain/data_sources/embedding_config.py"
+                                                           ]
+                                           },
+                    "PROVIDER_RETRY_BASE_DELAY_SECONDS":  {
+                                                              "required":  false,
+                                                              "type":  "float",
+                                                              "default":  "0.5",
+                                                              "min":  0,
+                                                              "sources":  [
+                                                                              "backend/config/settings.py"
+                                                                          ]
+                                                          },
+                    "PROVIDER_RETRY_MAX_ATTEMPTS":  {
+                                                        "required":  false,
+                                                        "type":  "int",
+                                                        "default":  "3",
+                                                        "min":  1,
+                                                        "sources":  [
+                                                                        "backend/config/settings.py"
+                                                                    ]
+                                                    },
+                    "PROVIDER_RETRY_MAX_DELAY_SECONDS":  {
+                                                             "required":  false,
+                                                             "type":  "float",
+                                                             "default":  "8.0",
+                                                             "min":  0,
+                                                             "sources":  [
+                                                                             "backend/config/settings.py"
+                                                                         ]
+                                                         },
+                    "TAVILY_API_KEY":  {
+                                           "required":  false,
+                                           "type":  "string",
+                                           "sources":  [
+                                                           "backend/brain/tools/tavily_search.py",
+                                                           "backend/config/settings.py"
+                                                       ]
+                                       },
+                    "TOOL_RETRY_BASE_DELAY_SECONDS":  {
+                                                          "required":  false,
+                                                          "type":  "float",
+                                                          "default":  "0.3",
+                                                          "min":  0,
+                                                          "sources":  [
+                                                                          "backend/config/settings.py"
+                                                                      ]
+                                                      },
+                    "TOOL_RETRY_MAX_ATTEMPTS":  {
+                                                    "required":  false,
+                                                    "type":  "int",
+                                                    "default":  "2",
+                                                    "min":  1,
+                                                    "sources":  [
+                                                                    "backend/config/settings.py"
+                                                                ]
+                                                },
+                    "TOOL_RETRY_MAX_DELAY_SECONDS":  {
+                                                         "required":  false,
+                                                         "type":  "float",
+                                                         "default":  "2.0",
+                                                         "min":  0,
+                                                         "sources":  [
+                                                                         "backend/config/settings.py"
+                                                                     ]
+                                                     },
+                    "ZOE_CHROMA_HOST":  {
+                                            "sources":  [
+                                                            "backend/agents/zoe/utils/knowledge_index_builder.py",
+                                                            "backend/brain/data_sources/vector_db.py",
+                                                            "backend/plugins/zoe_agent.py"
+                                                        ],
+                                            "default":  "localhost",
+                                            "type":  "string",
+                                            "required":  false
+                                        },
+                    "ZOE_CHROMA_MODE":  {
+                                            "sources":  [
+                                                            "backend/agents/zoe/utils/knowledge_index_builder.py",
+                                                            "backend/brain/data_sources/vector_db.py",
+                                                            "backend/plugins/zoe_agent.py"
+                                                        ],
+                                            "default":  "local",
+                                            "note":  "Local persistent storage by default; replica mode is opt-in.",
+                                            "type":  "string",
+                                            "required":  false
+                                        },
+                    "ZOE_CHROMA_PRIMARY_PORT":  {
+                                                    "default":  "8020",
+                                                    "sources":  [
+                                                                    "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                                ],
+                                                    "min":  1,
+                                                    "type":  "int",
+                                                    "required":  false,
+                                                    "max":  65535
+                                                },
+                    "ZOE_CHROMA_READ_PORTS":  {
+                                                  "sources":  [
+                                                                  "backend/agents/zoe/utils/knowledge_index_builder.py",
+                                                                  "backend/brain/data_sources/vector_db.py"
+                                                              ],
+                                                  "note":  "Optional comma-separated read replica ports.",
+                                                  "type":  "string",
+                                                  "required":  false
+                                              },
+                    "ZOE_CHROMA_READ1_PORT":  {
+                                                  "default":  "8022",
+                                                  "sources":  [
+                                                                  "backend/agents/zoe/utils/knowledge_index_builder.py",
+                                                                  "backend/brain/data_sources/vector_db.py",
+                                                                  "backend/plugins/zoe_agent.py"
+                                                              ],
+                                                  "min":  1,
+                                                  "type":  "int",
+                                                  "required":  false,
+                                                  "max":  65535
+                                              },
+                    "ZOE_CHROMA_READ2_PORT":  {
+                                                  "default":  "8023",
+                                                  "sources":  [
+                                                                  "backend/agents/zoe/utils/knowledge_index_builder.py",
+                                                                  "backend/brain/data_sources/vector_db.py",
+                                                                  "backend/plugins/zoe_agent.py"
+                                                              ],
+                                                  "min":  1,
+                                                  "type":  "int",
+                                                  "required":  false,
+                                                  "max":  65535
+                                              },
+                    "ZOE_INDEX_VERSION_FILE":  {
+                                                   "sources":  [
+                                                                   "backend/agents/zoe/utils/knowledge_index_builder.py",
+                                                                   "backend/brain/data_sources/vector_db.py"
+                                                               ],
+                                                   "default":  "agents/zoe/data/index_version.txt",
+                                                   "note":  "Base path for the active index manifest; storage mode suffix is appended.",
+                                                   "type":  "string",
+                                                   "required":  false
+                                               },
+                    "ZOE_RETRIEVAL_CACHE_ENABLED":  {
+                                                        "sources":  [
+                                                                        "backend/brain/data_sources/vector_db.py"
+                                                                    ],
+                                                        "default":  "true",
+                                                        "type":  "string",
+                                                        "required":  false
+                                                    },
+                    "ZOE_RETRIEVAL_CACHE_SIZE":  {
+                                                     "sources":  [
+                                                                     "backend/brain/data_sources/vector_db.py"
+                                                                 ],
+                                                     "min":  1,
+                                                     "default":  "1000",
+                                                     "type":  "int",
+                                                     "required":  false
+                                                 },
+                    "ZOE_VECTOR_DB_PATH":  {
+                                               "required":  false,
+                                               "type":  "string",
+                                               "sources":  [
+                                                               "backend/plugins/zoe_agent.py",
+                                                               "backend/config/settings.py"
+                                                           ]
+                                           }
+                },
+    "frontend":  {
+                     "ADMIN_EMAILS":  {
+                                          "required":  false,
+                                          "type":  "string",
+                                          "sources":  [
+                                                          "frontend/lib/auth-middleware.ts"
+                                                      ]
+                                      },
+                     "GOOGLE_CLIENT_ID":  {
+                                              "required":  false,
+                                              "type":  "string",
+                                              "sources":  [
+                                                              "frontend/lib/auth.ts"
+                                                          ]
+                                          },
+                     "GOOGLE_CLIENT_SECRET":  {
+                                                  "required":  false,
+                                                  "type":  "string",
+                                                  "sources":  [
+                                                                  "frontend/lib/auth.ts"
+                                                              ]
+                                              },
+                     "NEXTAUTH_SECRET":  {
+                                             "required":  false,
+                                             "type":  "string",
+                                             "sources":  [
+                                                             "frontend/lib/auth.ts"
+                                                         ],
+                                             "note":  "Required only if legacy NextAuth integration is enabled; verify its usage before enabling."
+                                         },
+                     "NEXT_PUBLIC_ADMIN_EMAILS":  {
+                                                      "required":  false,
+                                                      "type":  "string",
+                                                      "sources":  [
+                                                                      "frontend/lib/auth-middleware.ts"
+                                                                  ]
+                                                  },
+                     "NEXT_PUBLIC_API_URL":  {
+                                                 "required":  true,
+                                                 "type":  "url",
+                                                 "sources":  [
+                                                                 "frontend/app/api/chat/route.ts"
+                                                             ]
+                                             },
+                     "NEXT_PUBLIC_KEYCLOAK_CLIENT_ID":  {
+                                                            "required":  true,
+                                                            "type":  "string",
+                                                            "sources":  [
+                                                                            "frontend/lib/keycloak.ts"
+                                                                        ]
+                                                        },
+                     "NEXT_PUBLIC_KEYCLOAK_REALM":  {
+                                                        "required":  true,
+                                                        "type":  "string",
+                                                        "sources":  [
+                                                                        "frontend/lib/keycloak.ts"
+                                                                    ]
+                                                    },
+                     "NEXT_PUBLIC_KEYCLOAK_URL":  {
+                                                      "required":  true,
+                                                      "type":  "url",
+                                                      "sources":  [
+                                                                      "frontend/lib/keycloak.ts"
+                                                                  ]
+                                                  },
+                     "NODE_ENV":  {
+                                      "required":  false,
+                                      "type":  "string",
+                                      "sources":  [
+                                                      "frontend/lib/keycloak.ts"
+                                                  ]
+                                  }
+                 },
+    "faq":  {
+                "OPENAI_API_KEY":  {
+                                       "required":  true,
+                                       "note":  "Consumed implicitly by LangChain SDK; FAQ is a separately deployed optional service."
+                                   }
+            }
+}

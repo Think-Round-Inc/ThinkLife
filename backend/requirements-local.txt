@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# Optional local embeddings for development and benchmarking
+sentence-transformers
+langchain-huggingface

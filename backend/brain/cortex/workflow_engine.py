@@ -4,11 +4,11 @@ Executes agent requests using providers, tools, and data sources in a generalize
 """
 
 import asyncio
+import json
 import logging
 import time
 import uuid
-import os
-from typing import Dict, Any, List, Optional, TypedDict
+from typing import Dict, Any, AsyncGenerator, List, Optional, TypedDict
 from functools import reduce
 
 logger = logging.getLogger(__name__)
@@ -23,6 +23,20 @@ except ImportError:
         return decorator
 
 from ..specs import WorkflowStatus
+from ..lifecycle import managed_provider, DEFAULT_TOOL_TIMEOUT_SECONDS
+from ..resilience import run_tool_with_retry
+from config import settings
+from ..guardrails.policy_validator import PolicyValidator
+from evaluation import start_span, update_current_span, update_current_generation, score_current_trace, CostEstimator
+
+def _extract_usage_details(metadata: Dict[str, Any]) -> Optional[Dict[str, int]]:
+    usage = (metadata or {}).get("usage") or {}
+    details = {
+        k: usage[k]
+        for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+        if isinstance(usage.get(k), int)
+    }
+    return details or None
 
 class WorkflowState(TypedDict):
     """State for LangGraph workflow"""
@@ -55,6 +69,14 @@ class WorkflowState(TypedDict):
     is_validated: bool
     confidence_score: float
 
+    # Per-stage timing: stage_durations accumulates seconds across retries as the
+    # workflow runs; latency_ms is the final rounded-ms breakdown set in _finalize_node.
+    stage_durations: Dict[str, float]
+    latency_ms: Dict[str, float]
+
+    # Real $ cost, summed across retries (see CostEstimator.actual_cost, evaluation/estimators/)
+    total_cost_usd: float
+
 
 class WorkflowEngine:
     """LangGraph-based workflow orchestrator"""
@@ -63,11 +85,31 @@ class WorkflowEngine:
         self.executions: Dict[str, Dict[str, Any]] = {}
         self._initialized = False
         self.graph = None
+
+        self._executions_lock = asyncio.Lock()
+        self._max_tracked_executions = 500
+        self._vector_sources: Dict[str, Any] = {}
+        self._vector_source_lock = asyncio.Lock()
+        self._vector_sources_closing = False
+
+        self.provider_semaphore = asyncio.Semaphore(settings.max_concurrent_provider_calls)
     
     async def initialize(self):
+        self._vector_sources_closing = False
         self._initialized = True
         self._build_graph()
         logger.info("Workflow Engine initialized")
+
+    async def _record_execution(self, execution_id: str, final_state: Dict[str, Any]) -> None:
+        """
+        Record a completed execution's final state, evicting the oldest
+        entry once `_max_tracked_executions` is exceeded
+        """
+        async with self._executions_lock:
+            self.executions[execution_id] = final_state
+            while len(self.executions) > self._max_tracked_executions:
+                oldest_key = next(iter(self.executions))
+                del self.executions[oldest_key]
     
     def _build_graph(self):
         try:
@@ -159,10 +201,13 @@ class WorkflowEngine:
                 "start_time": start_time,
                 "end_time": None,
                 "validation_attempts": 0,
-                "max_validation_runs": 5,
+                "max_validation_runs": settings.max_validation_attempts,
                 "validation_feedback": None,
                 "is_validated": False,
-                "confidence_score": 0.0
+                "confidence_score": 0.0,
+                "stage_durations": {},
+                "latency_ms": {},
+                "total_cost_usd": 0.0
             }
             
             if self.graph:
@@ -170,7 +215,7 @@ class WorkflowEngine:
             else:
                 final_state = await self._execute_sequential(initial_state)
             
-            self.executions[execution_id] = final_state
+            await self._record_execution(execution_id, final_state)
             
             # Determine outcome
             final_content = final_state.get("final_content")
@@ -190,8 +235,8 @@ class WorkflowEngine:
             has_valid_content = final_content and final_content != "No response generated" and not final_content.startswith("Error:")
             is_successful = (llm_success and has_valid_content) or (has_valid_content and final_state["status"] in ["completed", "completed_with_errors"])
             
-            return {
-                "success": is_successful,
+            result = {
+                "success": bool(is_successful),  # schema check needs a real bool
                 "content": final_content or "",
                 "execution_id": execution_id,
                 "status": final_state["status"],
@@ -201,9 +246,18 @@ class WorkflowEngine:
                     "errors": final_state["errors"],
                     "duration_seconds": (final_state["end_time"] or time.time()) - final_state["start_time"],
                     "confidence_score": final_state.get("confidence_score", 0.0),
-                    "validation_attempts": final_state.get("validation_attempts", 0)
+                    "validation_attempts": final_state.get("validation_attempts", 0),
+                    "latency_ms": final_state.get("latency_ms", {}),
+                    "actual_cost_usd": final_state.get("total_cost_usd", 0.0) or None
                 }
             }
+
+            # Output guardrails (US 2.2): schema + policy checks before anything leaves the engine.
+            result.update(PolicyValidator().validate_result(
+                result, {"retrieved_context": self._format_data_source_context(final_state)}
+            ))
+            result.pop("_guardrails_report", None)  # dataclass, not JSON serializable
+            return result
             
         except Exception as e:
             logger.exception(f"Workflow execution failed for {execution_id}")
@@ -214,6 +268,99 @@ class WorkflowEngine:
                 "status": "failed",
                 "metadata": {"error": str(e)}
             }
+
+    async def stream_execution(self, specs: Any, request: Any) -> AsyncGenerator[str, None]:
+        """
+        Streaming counterpart to `execute_plan`.
+
+        The provider reply is buffered and policy-checked before the first chunk
+        is yielded, so blocked content never reaches the client.
+        """
+        execution_id = str(uuid.uuid4())
+        start_time = time.time()
+        state: WorkflowState = {
+            "execution_id": execution_id,
+            "request": request,
+            "specs": specs,
+            "data_source_results": [],
+            "tool_results": [],
+            "messages": [],
+            "context": {"session_id": getattr(request.user_context, "session_id", None)},
+            "llm_response": None,
+            "final_content": None,
+            "errors": [],
+            "execution_steps": [],
+            "status": "running",
+            "start_time": start_time,
+            "end_time": None,
+            "validation_attempts": 0,
+            "max_validation_runs": settings.max_validation_attempts,
+            "validation_feedback": None,
+            "is_validated": False,
+            "confidence_score": 0.0,
+        }
+
+        full_content_parts: List[str] = []
+        delivered: List[str] = []
+        try:
+            state = await self._initialize_node(state)
+            state = await self._query_data_sources_node(state)
+            state = await self._execute_tools_node(state)
+            state = await self._build_messages_node(state)
+
+            if not specs.provider:
+                raise ValueError("No provider specified")
+
+            config = specs.provider.to_dict() if hasattr(specs.provider, "to_dict") else {}
+            p_type = specs.provider.provider_type
+            config.pop("provider_type", None)
+            if "api_key" not in config:
+                provider_key = settings.provider_api_key(p_type)
+                if provider_key:
+                    config["api_key"] = provider_key
+
+            kwargs: Dict[str, Any] = {}
+            if specs.provider.model: kwargs["model"] = specs.provider.model
+            if specs.provider.temperature is not None: kwargs["temperature"] = specs.provider.temperature
+            if specs.provider.max_tokens: kwargs["max_tokens"] = specs.provider.max_tokens
+
+            async with self.provider_semaphore, managed_provider(p_type, config) as provider:
+                # ResilientProvider always has stream_response, so check what it wraps.
+                if hasattr(getattr(provider, "_inner", provider), "stream_response"):
+                    async for chunk in provider.stream_response(messages=state["messages"], **kwargs):
+                        if chunk:
+                            full_content_parts.append(chunk)
+                else:
+                    # Graceful degradation for providers without a streaming
+                    # implementation
+                    response = await provider.generate_response(messages=state["messages"], **kwargs)
+                    if response.get("success"):
+                        full_content_parts.append(response.get("content") or "")
+                    else:
+                        raise RuntimeError(response.get("metadata", {}).get("error", "Provider call failed"))
+
+            # Outside the provider context: a slow client must not hold a semaphore slot.
+            # shortcut: buffered, so no time-to-first-token benefit and no LLM-judge retry here;
+            # switch to windowed validation if streaming latency matters.
+            report = PolicyValidator().validate(
+                "".join(full_content_parts),
+                {"retrieved_context": self._format_data_source_context(state)},
+            )
+            chunks = full_content_parts if report.is_safe else [report.final_output]
+            for chunk in chunks:
+                if chunk:
+                    delivered.append(chunk)
+                    yield chunk
+
+            state["status"] = "completed"
+
+        finally:
+            state["final_content"] = "".join(delivered)
+            state["end_time"] = time.time()
+            if state["status"] == "running":
+                state["status"] = "failed"
+            await self._record_execution(execution_id, state)
+
     
     @observe(name="workflow_execute_graph")
     async def _execute_graph(self, initial_state: WorkflowState) -> WorkflowState:
@@ -267,88 +414,181 @@ class WorkflowEngine:
         state["execution_steps"].append("initialize")
         return state
     
-    @observe(name="workflow_node_query_data_sources")
+    async def _get_vector_source(self, source_config: Dict[str, Any]):
+        """Initialize once per retrieval configuration and reuse across requests."""
+        from ..data_sources import create_vector_data_source, DataSourceConfig
+        from ..specs import DataSourceType
+
+        config = dict(source_config)
+        config.pop("filter", None)
+        key = json.dumps(config, sort_keys=True)
+        async with self._vector_source_lock:
+            if self._vector_sources_closing:
+                raise RuntimeError("Workflow vector sources are shutting down")
+            if key not in self._vector_sources:
+                source = create_vector_data_source(DataSourceConfig(
+                    source_id="vector_db", source_type=DataSourceType.VECTOR_DB, config=config
+                ))
+                try:
+                    if not await source.initialize(config):
+                        raise RuntimeError("Vector source initialization failed; see retrieval logs")
+                except BaseException:
+                    try:
+                        await source.close()
+                    except Exception:
+                        logger.exception("Failed to close partially initialized vector source")
+                    raise
+                self._vector_sources[key] = source
+            return self._vector_sources[key]
+
+    async def _query_one_data_source(self, ds_spec, state: WorkflowState) -> Dict[str, Any]:
+        """
+        Query a single data source and return its result dict.
+        """
+        from ..data_sources import get_data_source_registry
+
+        registry = get_data_source_registry()
+        request = state["request"]
+
+        try:
+            source_name = str(ds_spec.source_type.value if hasattr(ds_spec.source_type, 'value') else ds_spec.source_type)
+
+            if source_name == "vector_db":
+                if not registry.check_data_source_available("vector_db"):
+                    return {"source": source_name, "error": "Not available", "_soft_unavailable": True}
+
+                config = ds_spec.config or {}
+                source = await self._get_vector_source(config)
+                query_res = await source.query(
+                    query=ds_spec.query or request.message,
+                    context={"filter": config.get("filter")},
+                    k=ds_spec.limit or 5
+                )
+                return {"source": source_name, "results": query_res, "count": len(query_res)}
+
+            return {"source": source_name, "error": "Unsupported data source type", "_soft_unavailable": True}
+
+        except Exception as e:
+            logger.warning(f"Data source query failed for {ds_spec.source_type}: {e}")
+            return {"source": str(ds_spec.source_type), "error": str(e), "_soft_unavailable": False}
+
+    @observe(name="workflow_node_query_data_sources", as_type="retriever", capture_input=False, capture_output=False)
     async def _query_data_sources_node(self, state: WorkflowState) -> WorkflowState:
         state["execution_steps"].append("query_data_sources")
-        
+        stage_t0 = time.perf_counter()
+
         try:
-            from ..data_sources import get_data_source_registry, create_vector_data_source, DataSourceConfig
-            from ..specs import DataSourceType
-            
-            registry = get_data_source_registry()
-            request = state["request"]
             specs = state["specs"]
+            enabled_specs = [ds for ds in specs.data_sources if ds.enabled]
+
+            # Data sources are independent of one another, so query them
+            # concurrently rather than one at a time.
+            gathered = await asyncio.gather(
+                *(self._query_one_data_source(ds_spec, state) for ds_spec in enabled_specs),
+                return_exceptions=True,
+            )
+
             results = []
-            
-            for ds_spec in specs.data_sources:
-                if not ds_spec.enabled: continue
-                
-                try:
-                    # Logic simplified for readability
-                    source_name = str(ds_spec.source_type.value if hasattr(ds_spec.source_type, 'value') else ds_spec.source_type)
-                    
-                    if source_name == "vector_db":
-                        if registry.check_data_source_available("vector_db"):
-                            config = DataSourceConfig(
-                                source_id="vector_db",
-                                source_type=DataSourceType.VECTOR_DB,
-                                config=ds_spec.config or {}
-                            )
-                            # Assuming proper initialization params
-                            vector_source = create_vector_data_source(config)
-                            init_config = ds_spec.config or {}
-                            
-                            if await vector_source.initialize(init_config):
-                                query_res = await vector_source.query(
-                                    query=ds_spec.query or request.message,
-                                    context={"filter": ds_spec.config.get("filter")},
-                                    k=ds_spec.limit or 5
-                                )
-                                results.append({
-                                    "source": source_name,
-                                    "results": query_res,
-                                    "count": len(query_res)
-                                })
-                                await vector_source.close()
-                            else:
-                                results.append({"source": source_name, "error": "Initialization failed"})
-                        else:
-                            results.append({"source": source_name, "error": "Not available"})
-                            
-                except Exception as e:
-                    logger.warning(f"Data source query failed for {ds_spec.source_type}: {e}")
-                    state["errors"].append(f"DS Error: {str(e)}")
-            
+            errors = []
+            for ds_spec, outcome in zip(enabled_specs, gathered):
+                if isinstance(outcome, BaseException):
+                    logger.exception(f"Data source query failed for {ds_spec.source_type}", exc_info=outcome)
+                    errors.append(f"DS Error: {str(outcome)}")
+                    continue
+
+                if "error" in outcome and not outcome.pop("_soft_unavailable", False):
+                    # A genuine query/initialize failure
+                    errors.append(f"DS Error: {outcome['error']}")
+                else:
+                    outcome.pop("_soft_unavailable", None)
+                    results.append(outcome)
+
             state["data_source_results"] = results
+            state["errors"].extend(errors)
+
+            query_texts = [ds.query or state["request"].message for ds in enabled_specs]
+            update_current_span(
+                input=query_texts[0] if len(query_texts) == 1 else query_texts,
+                output=results,
+                metadata={"data_source_count": len(specs.data_sources)},
+            )
             
         except Exception as e:
             logger.exception("Data source node error")
             state["errors"].append(str(e))
-        
+        finally:
+            durations = state.setdefault("stage_durations", {})
+            durations["retrieval"] = durations.get("retrieval", 0.0) + (time.perf_counter() - stage_t0)
+
         return state
     
+    async def _execute_one_tool(self, tool_spec, state: WorkflowState) -> Dict[str, Any]:
+        """
+        Run a single tool and return its result dict.
+        """
+        from ..tools import get_tool_registry, create_tool
+        registry = get_tool_registry()
+
+        if not registry.check_tool_available(tool_spec.name):
+            return {"tool": tool_spec.name, "error": "Not available"}
+
+        try:
+            tool_instance = create_tool(tool_spec.name, tool_spec.config)
+        except (ValueError, ImportError) as e:
+            logger.warning(f"Tool '{tool_spec.name}' available but not runnable: {e}")
+            return {"tool": tool_spec.name, "error": "Not available"}
+
+        call_kwargs = dict(tool_spec.required_params or {})
+        schema = tool_instance.get_parameters()
+        if "query" in schema and "query" not in call_kwargs:
+            call_kwargs["query"] = state["request"].message
+
+        try:
+            # run_tool_with_retry
+            tool_result = await run_tool_with_retry(tool_instance, DEFAULT_TOOL_TIMEOUT_SECONDS, **call_kwargs)
+            if tool_result.success:
+                return {"tool": tool_spec.name, "status": "executed", "result": tool_result.content}
+            return {"tool": tool_spec.name, "error": tool_result.error or "Tool execution failed"}
+        except asyncio.TimeoutError:
+            logger.warning(f"Tool '{tool_spec.name}' timed out")
+            return {"tool": tool_spec.name, "error": "Tool execution timed out"}
+        except Exception as e:
+            logger.exception(f"Tool '{tool_spec.name}' execution failed")
+            return {"tool": tool_spec.name, "error": str(e)}
+
     @observe(name="workflow_node_execute_tools")
     async def _execute_tools_node(self, state: WorkflowState) -> WorkflowState:
         state["execution_steps"].append("execute_tools")
         
         try:
-            from ..tools import get_tool_registry
-            registry = get_tool_registry()
+            enabled_specs = [t for t in state["specs"].tools if t.enabled]
+
+            # Tools are independent of one another, so run them concurrently
+            # rather than one at a time. return_exceptions=True
+            # means one tool's unexpected failure can't prevent the others'
+            # results from coming back (each tool already has its own
+            # try/except in _execute_one_tool, so this is a second line of
+            # defense, not the primary error handling).
+            async def traced(tool_spec):
+                with start_span(f"tool.{tool_spec.name}", as_type="tool", input={"tool": tool_spec.name}) as span:
+                    result = await self._execute_one_tool(tool_spec, state)
+                    if span is not None:
+                        span.update(output=result)
+                    return result
+
+            gathered = await asyncio.gather(
+                *(traced(tool_spec) for tool_spec in enabled_specs),
+                return_exceptions=True,
+            )
+
             results = []
-            
-            for tool in state["specs"].tools:
-                if not tool.enabled: continue
-                
-                if registry.check_tool_available(tool.name):
-                    # In a real implementation, we'd execute the tool here
-                    results.append({
-                        "tool": tool.name,
-                        "status": "executed",
-                        "result": "Tool execution placeholder" 
-                    })
+            for tool_spec, outcome in zip(enabled_specs, gathered):
+                if isinstance(outcome, BaseException):
+                    logger.exception(f"Tool '{tool_spec.name}' execution failed", exc_info=outcome)
+                    results.append({"tool": tool_spec.name, "error": str(outcome)})
                 else:
-                    results.append({"tool": tool.name, "error": "Not available"})
-            
+                    results.append(outcome)
+
             state["tool_results"] = results
             
         except Exception as e:
@@ -464,13 +704,18 @@ Please generate a better, more helpful, and complete response that addresses the
             for r in state["tool_results"]
         ])
 
-    @observe(name="workflow_node_call_provider", as_type="generation")
+    @observe(name="workflow_node_call_provider", as_type="generation", capture_input=False, capture_output=False)
     async def _call_provider_node(self, state: WorkflowState) -> WorkflowState:
+        # capture_input/capture_output are disabled above because @observe's default
+        # auto-capture would use this function's raw args/return value -- the full
+        # WorkflowState dict (messages, request, specs, ...) -- which is noisy and
+        # would clobber the more precise input/output set via update_current_generation
+        # below (auto-capture of the return value happens *after* this function body
+        # runs, so it would silently overwrite anything set mid-function).
         state["execution_steps"].append("call_provider")
-        
+        stage_t0 = time.perf_counter()
+
         try:
-            from ..providers import create_provider
-            
             specs = state["specs"]
             if not specs.provider:
                 raise ValueError("No provider specified")
@@ -479,20 +724,13 @@ Please generate a better, more helpful, and complete response that addresses the
             p_type = specs.provider.provider_type
             config.pop("provider_type", None)
             
-            # Auto-inject API keys
-            key_map = {
-                "openai": "OPENAI_API_KEY",
-                "anthropic": "ANTHROPIC_API_KEY", 
-                "gemini": "GEMINI_API_KEY"
-            }
-            if p_type in key_map and "api_key" not in config:
-                config["api_key"] = os.getenv(key_map[p_type])
+            # Auto-inject API keys from centralized settings (config/settings.py)
+            if "api_key" not in config:
+                provider_key = settings.provider_api_key(p_type)
+                if provider_key:
+                    config["api_key"] = provider_key
             
-            provider = create_provider(p_type, config)
-            if not await provider.initialize():
-                raise RuntimeError(f"Failed to initialize provider {p_type}")
-            
-            try:
+            async with self.provider_semaphore, managed_provider(p_type, config) as provider:
                 # Prepare params
                 kwargs = {}
                 if specs.provider.model: kwargs["model"] = specs.provider.model
@@ -502,29 +740,55 @@ Please generate a better, more helpful, and complete response that addresses the
                 
                 response = await provider.generate_response(messages=state["messages"], **kwargs)
                 state["llm_response"] = response
-                
+
                 if response.get("success"):
                     state["final_content"] = response.get("content", "")
                 else:
                     err = response.get("metadata", {}).get("error", "Unknown provider error")
                     state["errors"].append(err)
                     state["final_content"] = f"Error: {err}"
-                    
-            finally:
-                await provider.close()
+
+                # Attach model + real token usage to the generation span so Langfuse
+                # computes actual cost (requires model pricing configured server-side).
+                resp_metadata = response.get("metadata", {}) or {}
+                model_name = resp_metadata.get("model") or kwargs.get("model")
+                usage_details = _extract_usage_details(resp_metadata)
+                actual_cost_usd = CostEstimator.actual_cost(model_name, usage_details)
+                if actual_cost_usd is not None:
+                    state["total_cost_usd"] = state.get("total_cost_usd", 0.0) + actual_cost_usd
+
+                update_current_generation(
+                    model=model_name,
+                    input=state["messages"],
+                    output=response.get("content", ""),
+                    usage_details=usage_details,
+                    cost_details={"total": actual_cost_usd} if actual_cost_usd is not None else None,
+                    metadata={
+                        "provider": resp_metadata.get("provider", p_type),
+                        "finish_reason": resp_metadata.get("finish_reason"),
+                        "temperature": kwargs.get("temperature"),
+                        "max_tokens": kwargs.get("max_tokens"),
+                        "prompt": (specs.agent_metadata or {}).get("messages_context", {}).get("system_prompt_version"),
+                    },
+                )
+
                 
         except Exception as e:
             logger.exception("Provider call failed")
             state["errors"].append(str(e))
             state["final_content"] = f"Error calling provider: {str(e)}"
-        
+        finally:
+            durations = state.setdefault("stage_durations", {})
+            durations["llm_generation"] = durations.get("llm_generation", 0.0) + (time.perf_counter() - stage_t0)
+
         return state
-    
+
     @observe(name="workflow_node_validate_response")
     async def _validate_response_node(self, state: WorkflowState) -> WorkflowState:
         """Validate the LLM response for quality and sensibility with confidence scoring"""
         state["execution_steps"].append("validate_response")
         state["validation_attempts"] += 1
+        stage_t0 = time.perf_counter()
         
         try:
             # Get response content
@@ -545,8 +809,8 @@ Please generate a better, more helpful, and complete response that addresses the
             confidence = validation_result.get("confidence", 0.0)
             state["confidence_score"] = confidence
             
-            # Threshold check: >= 0.75 is acceptable
-            if confidence >= 0.75:
+            # Threshold check: see config.settings.confidence_threshold
+            if confidence >= settings.confidence_threshold:
                 state["is_validated"] = True
                 logger.info(f"Response validated successfully (attempt {state['validation_attempts']}, confidence: {confidence:.2f})")
             else:
@@ -560,9 +824,13 @@ Please generate a better, more helpful, and complete response that addresses the
             # If validation itself fails, use low confidence
             state["confidence_score"] = 0.5
             state["is_validated"] = True
-        
+        finally:
+            durations = state.setdefault("stage_durations", {})
+            durations["validation"] = durations.get("validation", 0.0) + (time.perf_counter() - stage_t0)
+
         return state
-    
+
+    @observe(name="workflow_validate_response_quality", as_type="evaluator", capture_input=False)
     async def _validate_response_quality(
         self,
         response: str,
@@ -572,7 +840,15 @@ Please generate a better, more helpful, and complete response that addresses the
         """
         Validate response quality using rule-based checks and LLM validation
         Returns confidence score (0.0 - 1.0) along with validation result
+
+        Typed as "evaluator" (assesses a prior LLM response), not "generation" --
+        the actual judge LLM call is nested as its own "generation" span below so
+        it still gets cost/usage tracking (evaluator-typed spans don't). capture_output
+        is left on (default) since the return value here is already a small, clean
+        {is_valid, confidence, ...} dict with many return points -- unlike
+        _call_provider_node, there's no noisy WorkflowState leaking into it.
         """
+        update_current_span(input={"user_message": user_message, "response": response})
         confidence_score = 0.0
         
         # Rule-based checks with confidence scoring
@@ -608,14 +884,11 @@ Please generate a better, more helpful, and complete response that addresses the
             p_type = specs.provider.provider_type
             config.pop("provider_type", None)
             
-            # Auto-inject API keys
-            key_map = {
-                "openai": "OPENAI_API_KEY",
-                "anthropic": "ANTHROPIC_API_KEY",
-                "gemini": "GEMINI_API_KEY"
-            }
-            if p_type in key_map and "api_key" not in config:
-                config["api_key"] = os.getenv(key_map[p_type])
+            # Auto-inject API keys from centralized settings (config/settings.py)
+            if "api_key" not in config:
+                provider_key = settings.provider_api_key(p_type)
+                if provider_key:
+                    config["api_key"] = provider_key
             
             provider = create_provider(p_type, config)
             if not await provider.initialize():
@@ -641,12 +914,22 @@ REASONING: <brief explanation>
 
 If score >= 75, the response is acceptable. Below 75, it needs improvement."""
 
-                validation_response = await provider.generate_response(
-                    messages=[{"role": "user", "content": validation_prompt}],
-                    max_tokens=200,
-                    temperature=0.3
-                )
-                
+                with start_span("judge_call", as_type="generation"):
+                    validation_response = await provider.generate_response(
+                        messages=[{"role": "user", "content": validation_prompt}],
+                        max_tokens=200,
+                        temperature=0.3
+                    )
+
+                    validation_metadata = validation_response.get("metadata", {}) or {}
+                    update_current_generation(
+                        model=validation_metadata.get("model") or specs.provider.model,
+                        input=validation_prompt,
+                        output=validation_response.get("content", ""),
+                        usage_details=_extract_usage_details(validation_metadata),
+                        metadata={"provider": validation_metadata.get("provider", p_type), "purpose": "response_validation"},
+                    )
+
                 validation_text = validation_response.get("content", "").strip()
                 
                 # Parse confidence score
@@ -665,7 +948,7 @@ If score >= 75, the response is acceptable. Below 75, it needs improvement."""
                     reasoning_match = re.search(r'REASONING:\s*(.+)', validation_text, re.IGNORECASE | re.DOTALL)
                     reasoning = reasoning_match.group(1).strip() if reasoning_match else "No reasoning provided"
                     
-                    is_valid = final_confidence >= 0.75
+                    is_valid = final_confidence >= settings.confidence_threshold
                     
                     if is_valid:
                         return {"is_valid": True, "confidence": final_confidence, "reasoning": reasoning}
@@ -679,7 +962,7 @@ If score >= 75, the response is acceptable. Below 75, it needs improvement."""
                     # Couldn't parse score, fall back to keyword check
                     logger.warning("Could not parse confidence score from validation response")
                     if "acceptable" in validation_text.lower() or "good" in validation_text.lower():
-                        return {"is_valid": True, "confidence": 0.75}
+                        return {"is_valid": True, "confidence": settings.confidence_threshold}
                     else:
                         return {"is_valid": False, "confidence": 0.5, "feedback": validation_text}
                     
@@ -697,9 +980,9 @@ If score >= 75, the response is acceptable. Below 75, it needs improvement."""
         # Check if confidence is below threshold after all attempts
         confidence = state.get("confidence_score", 0.0)
         
-        if confidence < 0.75:
+        if confidence < settings.confidence_threshold:
             # Replace with fallback response for low confidence
-            logger.warning(f"Final confidence {confidence:.2f} below threshold 0.75, using fallback response")
+            logger.warning(f"Final confidence {confidence:.2f} below threshold {settings.confidence_threshold}, using fallback response")
             
             # Generate appropriate fallback message
             fallback_messages = [
@@ -715,6 +998,21 @@ If score >= 75, the response is acceptable. Below 75, it needs improvement."""
         
         state["status"] = "completed_with_errors" if state["errors"] else "completed"
         state["end_time"] = time.time()
+
+        # Quality signal for the monitoring dashboard -- the LLM-judge confidence
+        # score computed in _validate_response_quality, persisted per-trace so it
+        # can be trended over time (see docs/EVAL_METRICS.md for the offline
+        # counterpart; this is the online, per-request analog).
+        score_current_trace(name="response_confidence", value=confidence, data_type="NUMERIC")
+
+        durations = state.get("stage_durations", {})
+        state["latency_ms"] = {
+            "total": round((state["end_time"] - state["start_time"]) * 1000, 1),
+            "retrieval": round(durations.get("retrieval", 0.0) * 1000, 1),
+            "llm_generation": round(durations.get("llm_generation", 0.0) * 1000, 1),
+            "validation": round(durations.get("validation", 0.0) * 1000, 1),
+        }
+
         logger.info(f"Workflow {state['execution_id']} finished: {state['status']} (confidence: {confidence:.2f}, attempts: {state.get('validation_attempts', 0)})")
         return state
 
@@ -789,6 +1087,15 @@ If score >= 75, the response is acceptable. Below 75, it needs improvement."""
         return "User Context:\n" + "\n".join(f"- {l}" for l in lines) if lines else ""
 
     async def shutdown(self):
+        # Application shutdown must drain active requests before closing shared sources.
+        async with self._vector_source_lock:
+            self._vector_sources_closing = True
+            for source in self._vector_sources.values():
+                try:
+                    await source.close()
+                except Exception:
+                    logger.exception("Failed to close vector source")
+            self._vector_sources.clear()
         logger.info("Workflow Engine shutdown")
 
 # Singleton

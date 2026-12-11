@@ -1,286 +1,328 @@
 # Epic 3: Retrieval & Knowledge Accuracy Improvements
 
-**Project:** ThinkLife — Zoe AI Companion  
-**User Stories:** 3.1 — Contextually Accurate Answers; 3.2 — Scalable Retrieval Architecture  
-**Author:** Sai Mounika  
-**Branch:** `SaiMounika`  
-**Scope:** Zoe Backend knowledge ingestion, ChromaDB retrieval, evaluation, and scaling experiments 
-
+**Project:** ThinkLife — Zoe AI Companion
+**User stories:** US3.1 — Contextually Accurate Answers; US3.2 — Scalable Retrieval Architecture
+**Scope:** Backend knowledge ingestion, retrieval, evaluation and scaling experiments
 **Document type:** Backend implementation and integration reference
 
-## At a glance
+## 1. Overview and objectives
 
-| Area | Story | What changed | Main code |
-| --- | --- | --- | --- |
-| Knowledge ingestion | 3.1 | Source-specific collections, overlapping chunks, metadata, incremental indexing | `backend/agents/zoe/utils/knowledge_index_builder.py` |
-| Retrieval quality | 3.1 | Dense search, BM25 sparse search, RRF hybrid ranking, application-level metadata filtering | `backend/brain/data_sources/vector_db.py` |
-| Retrieval evaluation | 3.1 | Relevance cases and latency/Hit@k/MRR reporting | `backend/brain/data_sources/evaluation_queries.json`, `vector_db.py` |
-| Scaling prototype | 3.2 | Primary and read-replica ChromaDB services, explicit collection synchronization | `backend/docker-compose.replication.yml`, `knowledge_index_builder.py` |
-| Query performance | 3.2 | Bounded in-memory LRU result cache and repeat-query diagnostics | `vector_db.py`, `backend/test_lru_cache.py` |
-| Delivery and configuration | 3.1 / 3.2 | Package list, sample environment configuration, three knowledge datasets | `backend/requirements.txt`, `backend/.env.example`, `backend/data/` |
+Epic 3 improves how Zoe prepares knowledge and retrieves relevant passages. The implementation combines dense semantic retrieval, BM25 keyword ranking and reciprocal rank fusion (RRF), with native ChromaDB metadata filtering. Local persistent ChromaDB is the default; an optional primary/read-replica topology supports scaling experiments. Indexing is separated from retrieval, and reusable vector sources retain a bounded LRU cache across requests.
 
-## What this work changes
+| Area | Story | Implementation |
+|---|---|---|
+| Knowledge preparation | US3.1 | Source-specific collections, overlapping chunks, metadata and corrected empathy ingestion |
+| Retrieval | US3.1 | Configurable embeddings, dense/BM25/RRF ranking, native filters and 65-query evaluation |
+| Scaling | US3.2 | Local and replica modes, source-based partitioning, explicit synchronization and versioned collections |
+| Performance | US3.2 | Persistent source lifecycle, LRU cache, incremental indexing and concurrency benchmarks |
 
-Epic 3 improves how Zoe prepares its knowledge and finds relevant passages when a user asks a question. The retrieval path now combines semantic similarity with keyword matching, separates the knowledge sources into three ChromaDB collections, and can read from two synchronized ChromaDB instances. The same work adds a bounded in-memory LRU cache and scripts for checking retrieval quality and timing.
-
-The main design decision was to keep the indexing process separate from the query path. Indexing writes to the primary instance and explicitly copies the resulting collections to the read replicas. Queries use a replica and rank results from the indexed documents. **This is an application-managed replication prototype, not automatic database replication or production failover.**
+The replica topology is application-managed, not native automatic database replication or production failover.
 
 ## Story 3.1 — Knowledge preparation and retrieval
 
-### Knowledge sources and chunking
+### 2. Knowledge sources, chunking and metadata
 
-`agents/zoe/utils/knowledge_index_builder.py` reads three source files:
+Paths below are relative to `backend/`.
 
-| Input | What is indexed | Collection |
-| --- | --- | --- |
-| `data/context.txt` | Context text split into overlapping chunks | `zoe_context` |
-| `data/knowledge_base.json` | Each question paired with chunks of its answer | `zoe_knowledge_shard` |
-| `data/empathetic_dialogues_train.csv` | Structured emotion, situation, dialogue, and response examples | `zoe_empathy` |
+| Input | Indexed content | Collection base | Observed records |
+|---|---|---|---:|
+| `data/context.txt` | Overlapping context passages | `zoe_context` | 55 |
+| `data/knowledge_base.json` | Questions paired with answer chunks | `zoe_knowledge_shard` | 88 |
+| `data/empathetic_dialogues_train.csv` | Emotion, situation, dialogue and agent response | `zoe_empathy` | 70 |
+| **Total** | | | **213** |
 
-Context and knowledge answers use **300-character chunks with 50-character overlap**. Empathy examples are assembled as individual documents rather than split using the same chunker. The builder defaults to the first **500** empathy examples and indexes in batches of **25**. Chunk size and overlap are currently constants in the builder; the similarly named values in `.env.example` do not override them.
+Context and knowledge answers use fixed 300-character chunks with 50-character overlap. Empathy examples are assembled individually. The default maximum is 500 empathy examples and the indexing batch size is 25. Chunk size and overlap are builder constants, not environment overrides. Metadata includes `source_type`, `source_key`, `parent_id`, and source-specific fields such as `category` and `emotion`. Deterministic IDs derived from source keys support incremental comparisons.
 
-Each document carries metadata including `source_type`, `source_key`, and `parent_id`; knowledge entries also include `category`, and empathy entries include `emotion`. IDs are generated deterministically from `source_key`, which makes it possible to compare records during incremental indexing.
+The empathy ingestion pipeline extracts agent responses from the `response` column of `empathetic_dialogues_train.csv` and indexes them alongside the corresponding situation and dialogue context. Response completeness was verified across all 70 empathy documents on the primary instance and both read replicas.
 
-The builder offers a full rebuild, a user-selected batch rebuild, and incremental indexing. Incremental mode compares stored text and metadata with the newly loaded records, upserts changes, and deletes records that no longer exist. All three modes verify the managed collections before synchronization.
+| Instance | Indexed empathy documents | Nonempty agent responses | Missing/empty |
+|---|---:|---:|---:|
+| Primary (8020) | 70 | 70 | 0 |
+| Read replica 1 (8022) | 70 | 70 | 0 |
+| Read replica 2 (8023) | 70 | 70 | 0 |
+| Total physical records | 210 | 210 | 0 |
 
-### Embedding model
+Response completeness is 100% across the three instances (70 logical examples). This verifies populated response fields, not the clinical quality of the responses.
 
-Both indexing and retrieval use `sentence-transformers/all-MiniLM-L6-v2` through `HuggingFaceEmbeddings`. The retrieval source rejects a configured model name that differs from the model used for indexing. This prevents accidental mixing of embeddings from different models. The code establishes a consistent model choice; it does **not** include a recorded side-by-side comparison proving this model outperforms alternatives.
+### 3. Empathetic dialogue dataset provenance
 
-### Hybrid ranking
+The empathetic dialogue dataset was prepared to improve Zoe's ability to understand emotional context and provide empathetic, supportive and contextually appropriate responses.
 
-`brain/data_sources/vector_db.py` supports three retrieval modes:
+The dialogue examples were manually paraphrased and adapted to align with Zoe's conversational style and emotional support requirements.
 
-- `dense`: embed the query and retrieve nearest neighbors from eligible ChromaDB collections.
-- `sparse`: rank the locally loaded document snapshot with BM25 keyword scores.
-- `hybrid` (default): combine the dense and sparse result rankings using reciprocal rank fusion (RRF), with a rank offset of 60.
+The following conversational datasets were considered as research references during dataset preparation:
 
-Dense search and BM25 each contribute candidates; hybrid mode merges their ranks and returns up to `k` documents (default `5`). Each returned item contains its content, metadata, source label, score, and document ID. The BM25 corpus is loaded into memory when the data source initializes.
+- [EmpatheticDialogues — Meta/Facebook AI Research](https://github.com/facebookresearch/EmpatheticDialogues)
+- [Emotional Support Conversation (ESConv)](https://github.com/thu-coai/Emotional-Support-Conversation)
+- [DailyDialog](https://aclanthology.org/I17-1099/)
 
-Filtering is handled through the `filter` query argument or `context["filter"]`. Supported metadata conditions include equality, inequality, membership (`$in` / `$nin`), and `$and` / `$or`. A `source_type` condition can narrow the collections searched. Filtering is also checked against returned document metadata; it is not currently passed to ChromaDB as a server-side `where` condition.
+The referenced datasets remain subject to their respective licensing and usage conditions. Confirmation of the sources actually used and applicable license terms is pending; this section does not assert that permission for redistribution or commercial use has been established.
 
-### Retrieval flow (simplified)
+### 4. Configurable embedding architecture
 
-```text
-receive query, retrieval mode, k, and optional metadata filter
-check the index version and the in-memory result cache
-if a matching cached result exists: return a copy
-choose a configured read replica
-restrict candidate documents using metadata
-run dense retrieval and/or BM25, depending on mode
-if hybrid: fuse the two rankings using RRF
-return the top k results and cache a copy when enabled
+Indexing and retrieval share `brain/data_sources/embedding_config.py`, replacing the hardcoded MiniLM configuration. The provider and model are configurable independently of the chat LLM.
+
+| Provider | Default model | Dimensions for listed model | Validation |
+|---|---|---:|---|
+| `openrouter` (default) | `openai/text-embedding-3-small` | 1536 | API and retrieval tested |
+| `openai` | `text-embedding-3-small` | 1536 | Supported; direct API not independently tested |
+| `huggingface` | `sentence-transformers/all-MiniLM-L6-v2` | 384 | Local and replica retrieval tested |
+
+The index manifest records generation ID, embedding provider, model and dimensions. Retrieval rejects incompatible manifests; incremental indexing falls back to a full rebuild when the previous embedding identity is incompatible. Changing the provider or model requires a compatible index and source initialization. There is no silent provider fallback. OpenRouter/OpenAI require their corresponding API keys; Hugging Face loads optional dependencies only when selected.
+
+### 5. MiniLM vs. text-embedding-3-small evaluation
+
+MiniLM was initially chosen to explore compact vectors and local inference without embedding API calls. The comparative evaluation uses 213 records and the same 65-query harness (`brain/data_sources/evaluation_queries.json`) for both models and both storage modes. Dense-only retrieval is the baseline within the updated implementation, not a rerun of the historical staging application. Hit@k and MRR@5 measure the harness's expected retrieval matches, not generated-answer correctness. Filtered evaluation uses expected source metadata; compliance is not an authorization test.
+
+**Retrieval quality (identical aggregate results between local and replica modes for each model)**
+
+| Mode | Model | Hit@1 | Hit@3 | Hit@5 | MRR@5 |
+|---|---|---:|---:|---:|---:|
+| Dense | text-embedding-3-small | 93.8% | 98.5% | 98.5% | 0.962 |
+| Dense | MiniLM | 92.3% | 93.8% | 95.4% | 0.932 |
+| Unfiltered hybrid | text-embedding-3-small | 86.2% | 95.4% | 96.9% | 0.911 |
+| Unfiltered hybrid | MiniLM | 84.6% | 95.4% | 96.9% | 0.898 |
+| Filtered hybrid | text-embedding-3-small | 86.2% | 95.4% | 95.4% | 0.908 |
+| Filtered hybrid | MiniLM | 86.2% | 95.4% | 96.9% | 0.908 |
+
+All four configurations achieved 100% metadata compliance in filtered retrieval.
+
+**Retrieval latency (ms; average / P95)**
+
+| Mode | OpenRouter local | OpenRouter replica | MiniLM local | MiniLM replica |
+|---|---:|---:|---:|---:|
+| Dense | 376.41 / 438.78 | 627.05 / 715.70 | 33.76 / 41.77 | 284.01 / 341.92 |
+| Unfiltered hybrid | 346.67 / 384.68 | 606.14 / 690.20 | 35.15 / 53.87 | 288.42 / 320.50 |
+| Filtered hybrid | 340.69 / 407.67 | 405.82 / 479.60 | 26.53 / 35.61 | 126.79 / 161.96 |
+
+| Full indexing duration | Local | Replica |
+|---|---:|---:|
+| OpenRouter | 13.77 s | 31.70 s |
+| MiniLM | 29.28 s | 42.19 s |
+
+MiniLM reduced average latency by 89.86–92.21% locally and 52.42–68.76% in replica mode. OpenRouter achieved stronger dense ranking and faster observed full indexing. Hybrid ranking did not universally improve Hit@k or MRR over dense-only retrieval. The results support retaining hybrid retrieval as a configurable complementary strategy rather than claiming a universal accuracy gain.
+
+**Decision:** OpenRouter remains the default for integration consistency and reduced explicit local ML dependencies. MiniLM remains optional for latency-sensitive local inference. Local persistent ChromaDB is the default storage mode. The results are single-environment measurements and include external API latency for OpenRouter.
+
+### 6. Dense, BM25 and RRF hybrid retrieval
+
+`brain/data_sources/vector_db.py` supports dense nearest-neighbor search, sparse BM25 ranking and hybrid retrieval (default). Hybrid retrieval fuses ranked candidates using RRF with rank offset 60: each ranking contributes `1 / (60 + rank)` to a document's score. Default result count is 5 and candidate count is 20 (at least k). BM25 is built from the loaded document snapshot. Results include content, metadata, source, score and document ID.
+
+### 7. Native ChromaDB metadata filtering
+
+Filters supplied through the query argument or context are passed to dense ChromaDB queries as `where`, rather than only removing candidates after retrieval. Source constraints can narrow the eligible collections. Sparse candidates and returned metadata are also checked against the filter. Supported conditions include equality, inequality, membership and logical combinations. Filter values participate in the cache key to prevent cross-filter result reuse.
+
+```mermaid
+flowchart TD
+    A[Zoe retrieval request] --> B[Reusable vector source]
+    B --> C[Check active index generation]
+    C --> D[Refresh sparse snapshot and invalidate cache if changed]
+    D --> E{Cache hit?}
+    E -->|Yes| F[Return cached copy]
+    E -->|No| G[Select eligible collections and client]
+    G --> H[Dense search with native where]
+    G --> I[BM25 with metadata constraints]
+    H --> J[RRF for hybrid mode]
+    I --> J
+    J --> K[Top k results and cache copy]
 ```
+
+Dense-only and sparse-only modes bypass fusion. Version refresh precedes cache lookup; incompatible manifests or retrieval failures are logged and raised by the vector source rather than deliberately serving stale results.
 
 ## Story 3.2 — Scaling and cache behavior
 
-### ChromaDB layout
+### 8. Local and replica deployment modes
 
-The Docker Compose file defines the following independent ChromaDB services:
+| Mode | Client | Storage | Purpose |
+|---|---|---|---|
+| `local` (default) | `PersistentClient` | `backend/chroma_db/` by default | Local development and standard retrieval without Chroma servers |
+| `replica` (opt-in) | `HttpClient` | Primary and configured read replicas | Explicit replication and read-routing experiments |
 
-| Service | Host port | Role in the current setup |
-| --- | --- | --- |
-| `chroma-primary` | `8020` | Index writes |
-| `chroma-secondary` | `8021` | Additional instance for replication experiments |
-| `chroma-read-1` | `8022` | Query replica |
-| `chroma-read-2` | `8023` | Query replica |
-| `chroma-snapshot` | `8024` | Snapshot/restore experiments |
+Zoe's `DataSourceSpec` passes the appropriate mode and connection settings. Local mode requires a compatible built index. Replica mode requires reachable configured servers and a compatible generation; it does not silently switch to a different local index on failure. Available replicas are discovered at initialization, with failures logged. There is no continuous failover controller.
 
-All containers have their own bind-mounted data directories under `backend/replication_data/`. Merely starting these containers does not synchronize their data. The index builder copies the three managed collections from the primary to the two read replicas, then compares IDs, text, metadata, and embeddings to check consistency. The index-version file is published only after those checks pass.
+### 9. ChromaDB scaling patterns and sharding evaluation
 
-At query time, `VectorDataSource` connects to available read replicas and selects one using round-robin routing. Initialization checks the document snapshots for consistency. If a replica cannot be reached at startup, the source logs the failure and can proceed with another available replica; there is no automatic continuous synchronization or complete failover controller.
+The study compared source-separated collections, a shared collection with metadata restrictions, and hash-partitioned collections. These are single-host partitioning strategies, not independent distributed production shards.
 
-The collections are separated by **source type**, not automatically distributed across machines as independently partitioned production shards. Separate `replication.py` and `sharding.py` research scripts are not required for the deployed retrieval path. The Docker configuration and index-builder synchronization are the implementation described here.
+**Method:** 1,065 records created by expanding the 213-record corpus with synthetic duplicates and unique IDs; 65 queries repeated twice per strategy/workload; concurrency 5; precomputed query embeddings; dense retrieval only; application LRU and BM25 excluded. Each workload contains 130 queries.
 
-### LRU retrieval cache
+| Strategy | Build time (s) | Index docs/s | Unfiltered avg / P95 (ms) | Unfiltered QPS | Filtered avg / P95 (ms) | Filtered QPS |
+|---|---:|---:|---:|---:|---:|---:|
+| Collection-based | 2.877 | 370.18 | 86.78 / 145.32 | 56.61 | 34.66 / 78.17 | 136.94 |
+| Metadata-based | 3.198 | 333.07 | 32.05 / 70.50 | 150.07 | 35.36 / 65.88 | 134.94 |
+| Hash-based | 3.949 | 269.66 | 88.62 / 144.78 | 54.99 | 96.30 / 154.63 | 50.98 |
 
-`VectorDataSource` uses `cachetools.LRUCache` with a default capacity of **1,000 entries**, controlled by `ZOE_RETRIEVAL_CACHE_SIZE`. The cache is enabled by default and can be disabled with `ZOE_RETRIEVAL_CACHE_ENABLED=false`.
+All strategies achieved source Hit@5 of 98.46% unfiltered and 100% filtered, with zero empty results and 100% filtered metadata compliance. Source Hit@5 checks source category, not exact semantic relevance. Collection-based distribution was 275/440/350; hash distribution was 382/330/353, reducing the max–min record spread from 165 to 52. Balanced record counts do not establish balanced query traffic.
 
-A cache key includes the normalized query text, result count, candidate count, retrieval mode, and serialized metadata filter. The implementation returns deep copies of cached results, tracks hit/miss counts, and exposes `cache_stats()` for inspection. Least-recently-used entries are evicted when the capacity is reached.
+**Decision:** Retain source-separated collections for source-aware routing, independent collection management and strong filtered throughput. Metadata-based retrieval was fastest unfiltered and had lower filtered P95; hash partitioning balanced record counts but incurred higher query overhead in this study. The results do not establish multi-node scaling.
 
-The cache is **in memory**, not persisted in ChromaDB or Redis. It is cleared when the data source closes or is reinitialized. The index builder writes a version marker after successful replica synchronization; when the query source detects a different marker, it clears the cache and requires a restart or an explicit `refresh_sparse_index()` before serving the new index. In the current `query()` implementation, that condition is logged and returns an empty result rather than automatically refreshing the sparse index.
+### 10. Primary and read-replica architecture
 
-**Integration caveat:** The current `brain/cortex/workflow_engine.py` creates, initializes, queries, and closes a `VectorDataSource` for each data-source execution. This means the cache is not retained across separate chat requests through that workflow. The standalone cache test reuses one source instance, which is a different lifecycle. A long-lived shared data source would be needed to realize cross-request cache hits in the main application.
-
-## Files changed and files added
-
-The inventory below covers the Epic 3 change set. Existing shared integration modules are listed separately.
-
-### Existing files updated
-
-| File | Change | Why it matters |
-| --- | --- | --- |
-| `backend/brain/data_sources/vector_db.py` | Added dense/BM25 hybrid retrieval, RRF, metadata filtering, replica routing, LRU cache, and retrieval diagnostics | Main query-side implementation for both stories |
-| `backend/agents/zoe/utils/knowledge_index_builder.py` | Updated ingestion, chunking, metadata, incremental indexing, replica synchronization, and index-version publication | Produces the collections consumed by retrieval |
-| `backend/requirements.txt` | Added `cachetools` for LRU caching and `rank-bm25` for BM25 sparse retrieval | Ensures the retrieval dependencies install in a clean environment |
-
-### Files introduced in the Epic 3 change set
-
-| File | Purpose | Used by |
-| --- | --- | --- |
-| `backend/brain/data_sources/evaluation_queries.json` | Retrieval relevance cases and expected source/parent metadata | Retrieval evaluation entry point |
-| `backend/data/context.txt` | Context knowledge | Index builder |
-| `backend/data/knowledge_base.json` | Knowledge Q&A entries | Index builder |
-| `backend/data/empathetic_dialogues_train.csv` | Empathetic dialogue examples | Index builder |
-| `backend/docker-compose.replication.yml` | Primary, secondary, two read replicas, snapshot test instance | Local ChromaDB scaling setup |
-| `backend/test_lru_cache.py` | Repeated-query cache and timing diagnostics | Developer verification |
-| `backend/.env.example` | Example embedding, dataset, cache, and index-version settings | Local setup and deployment configuration |
-
-The distinction between updated and introduced files applies to this change set. The architecture document is maintained separately from the runtime implementation.
-
-Research scripts such as `replication.py`, `sharding.py`, and `vertical_scaling.py` are not runtime dependencies of the documented retrieval path.
-
-## Integration impact: other user stories and shared modules
-
-The following existing modules are integration points. They are not included in the Epic 3 file-change inventory:
-
-| Existing module | Dependency / review point |
-| --- | --- |
-| `backend/plugins/zoe_agent.py` | Creates Zoe's vector data-source specification; still supplies legacy `collection_name` and `db_path` fields. The new replica-based source uses host/port settings instead. |
-| `backend/brain/cortex/workflow_engine.py` | Constructs the vector source, initializes it, sends the query, and closes it. This lifecycle prevents cross-request LRU reuse and adds initialization overhead. |
-| `backend/brain/data_sources/data_source_registry.py` | Must continue to report `vector_db` as an available data-source type for initialization to succeed. |
-| `backend/brain/data_sources/base_data_source.py` and `backend/brain/specs/` | Provide the data-source configuration, interface, and result contract consumed by the workflow. |
-| `backend/agents/zoe/zoe_service.py` and `backend/agents/zoe/zoe_core.py` | Consume the response path through Zoe's agent and Cortex; end-to-end tests should confirm that retrieved context reaches generation as intended. |
-| `backend/brain/cortex/workflow_engine.py` context formatter | Must handle the nested `{"source": "vector_db", "results": [...]}` shape and avoid treating missing/empty retrieval as successful grounding. |
-| `backend/agents/zoe/data/index_version.txt` | Local version marker must be accessible at the same configured path to the indexing and query processes. |
-
-Changes to these shared modules require regression checks for the retrieval lifecycle, result contract, and Zoe response generation.
-
-## Runtime dependencies and configuration
-
-### Python packages
-
-From `backend/requirements.txt`, the relevant packages include `chromadb`, `langchain-huggingface`, `sentence-transformers`, `pandas`, `python-dotenv`, and `cachetools`.
-
-`rank-bm25` provides `BM25Okapi` for sparse retrieval; `cachetools` provides the LRU result cache.
-
-| Dependency | Purpose | Requirement status |
-| --- | --- | --- |
-| `chromadb` | Vector storage and HTTP client | Present |
-| `langchain-huggingface` | Embedding adapter | Present |
-| `sentence-transformers` | Local MiniLM embedding model | Present |
-| `cachetools` | `LRUCache` implementation | Present |
-| `rank-bm25` | BM25 keyword retrieval (`rank_bm25` import) | Present |
-| `pandas` | Empathetic-dialogue CSV ingestion | Present |
-| `python-dotenv` | Environment loading | Present |
-
-### Settings
-
-| Setting | Current value or behavior |
-| --- | --- |
-| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` (must match the indexed model) |
-| `CONTEXT_TXT_PATH` | `data/context.txt` |
-| `KNOWLEDGE_JSON_PATH` | `data/knowledge_base.json` |
-| `EMPATHY_CSV_PATH` | `data/empathetic_dialogues_train.csv` |
-| `ZOE_CHROMA_HOST` | Defaults to `localhost` in code |
-| `ZOE_CHROMA_PRIMARY_PORT` | Defaults to `8020` in the index builder |
-| `ZOE_CHROMA_READ1_PORT` / `ZOE_CHROMA_READ2_PORT` | Default to `8022` / `8023` |
-| `ZOE_CHROMA_READ_PORTS` | Optional comma-separated read ports used by the query source |
-| `ZOE_RETRIEVAL_CACHE_ENABLED` | `true` by default |
-| `ZOE_RETRIEVAL_CACHE_SIZE` | `1000` by default |
-| `ZOE_INDEX_VERSION_FILE` | `agents/zoe/data/index_version.txt` |
-| `BATCH_INDEX_SIZE` | `25` by default |
-| `MAX_EMPATHY_EXAMPLES` | `500` by default |
-
-The `.env.example` contains dataset, embedding, cache, and version settings, but does not list the replica host/port variables. The code defaults are documented above; deployments with a different topology must set the corresponding environment variables. Secrets belong in runtime configuration, not the example file.
-
-The `.env.example` also contains `CHUNK_SIZE=300` and `CHUNK_OVERLAP=50`; these values are currently hardcoded in the builder. `CHROMA_DB_DIR` and `CHROMA_COLLECTION_NAME` remain in the configuration for legacy compatibility, but the current HTTP replica path uses the named source collections and configured ports.
-
-## Local verification
-
-Run the following commands from the `backend` directory. A running Docker engine is required for the ChromaDB services.
-
-```powershell
-python -m pip install -r requirements.txt
-
-docker compose -f docker-compose.replication.yml up -d
-
-# Build the three collections and synchronize both read replicas.
-python -m agents.zoe.utils.knowledge_index_builder
-# Choose 1 for a full rebuild, or 3 for incremental indexing.
-
-# Compare unfiltered/filtered hybrid retrieval and print Hit@k, MRR@5, latency.
-python -m brain.data_sources.vector_db
-
-# Include query throughput and replica-routing measurements.
-python -m brain.data_sources.vector_db --benchmark --concurrency 5
-
-# Exercise cache hits/misses using one initialized source instance.
-python test_lru_cache.py
+```mermaid
+flowchart TD
+    A[Context / knowledge / empathy sources] --> B[Index builder + shared embeddings]
+    B --> C[Primary 8020: new generation]
+    C --> D[Read replica 1: 8022]
+    C --> E[Read replica 2: 8023]
+    D --> F[Verify generation and publish manifest]
+    E --> F
+    C --> F
+    G[Reusable Zoe vector source] --> H[Round-robin read routing]
+    F -. Active generation .-> G
+    H --> D
+    H --> E
 ```
 
-The index builder's `--benchmark` option prints indexing and synchronization timings:
+| Service | Host port | Persistent directory under backend | Role |
+|---|---:|---|---|
+| `chroma-primary` | 8020 | `replication_data/primary` | Index writes |
+| `chroma-read-1` | 8022 | `replication_data/read1` | Read replica |
+| `chroma-read-2` | 8023 | `replication_data/read2` | Read replica |
 
-```powershell
-python -m agents.zoe.utils.knowledge_index_builder --benchmark
-```
+The replication architecture consists of three ChromaDB instances running the pinned `chromadb/chroma:1.5.9` image. The primary instance handles index writes, while the two read replicas serve retrieval requests. The index builder explicitly synchronizes and verifies each new generation before making it available for retrieval. Starting the containers alone does not synchronize the indexed data.
 
-`test_lru_cache.py` repeats the questions “What is ThinkLife?” and “How does Zoe work?”, and prints cache status, response time, document count, hit/miss totals, and hit rate. It is a diagnostic script, **not an automated assertion-based test suite**. The evaluation entry point reads `brain/data_sources/evaluation_queries.json` and reports Hit@1, Hit@3, Hit@5, MRR@5, average latency, P95 latency, and filtered metadata compliance. Its benchmark mode additionally reports QPS, P95/P99, empty results, and replica routing.
+| Replication pattern considered | Role / trade-off | Decision |
+|---|---|---|
+| Primary-secondary | Separate write and standby roles; requires promotion and synchronization management | No separate standby in active topology |
+| Primary with read replicas | Distribute reads across synchronized copies; extra storage and sync cost | Implemented and benchmarked |
+| Snapshot/restore | Point-in-time recovery, not live read routing | Not part of active topology |
 
-The benchmark scripts report metrics at runtime. No baseline or comparative performance measurements are included in this document. Reproducible comparisons require dataset size, hardware, replica configuration, cache state, and concurrency to be recorded alongside results.
+Only the implemented read-replica pattern was benchmarked here; alternative patterns are architectural comparisons.
 
-## Dependencies and conflicts
+### 11. Versioned collections and incremental indexing
 
-- **Depends on:** Zoe's existing agent and Cortex request flow, the data-source interface and registry, ChromaDB services, the embedding model, and the three knowledge datasets. The retrieval module expects the collections produced by the index builder; running the chat backend alone does not populate them.
-- **Blocks:** No specific downstream user story is confirmed as blocked by Epic 3. End-to-end integration should nevertheless verify that Zoe receives retrieved context, handles empty results safely, and uses the intended replica/index version.
-- **Shared files and integration ownership:** `backend/brain/cortex/workflow_engine.py`, `backend/plugins/zoe_agent.py`, `backend/agents/zoe/zoe_service.py`, `backend/brain/data_sources/data_source_registry.py`, and `backend/brain/specs/` are existing integration points. **They are outside the Epic 3 change set.** Changes to their lifecycle, request/response contracts, or configuration may affect Epic 3 and other user stories.
-- **Shared configuration:** `backend/requirements.txt` and `backend/.env.example` can be edited by multiple contributors. Concurrent changes to these files must preserve package additions and environment settings required by other components.
+The builder creates new collections named `<base>_<generation>` rather than deleting active collections. It verifies primary contents, copies new collections to both configured read replicas, compares record signatures (IDs, documents, metadata and embedding values), and atomically publishes the manifest only after successful verification. Old generations remain available; automated retention/cleanup is not implemented.
 
-## Change-sensitive contracts
+Incremental indexing compares deterministic IDs, text and metadata against a compatible previous generation. Unchanged vectors are copied; changed/new records are embedded; removed records are excluded. A new generation is still built and verified. Full, batch and incremental modes support non-interactive CLI flags for automation.
 
-| Contract / assumption | Producer | Consumer | What to recheck if changed |
-| --- | --- | --- | --- |
-| Collection names (`zoe_context`, `zoe_knowledge_shard`, `zoe_empathy`) | Knowledge index builder | `VectorDataSource` | Collection discovery, query results, and tests |
-| Embedding model name | Index builder | Vector query source | Rebuild index and verify model compatibility |
-| Document metadata (`source_type`, `source_key`, `parent_id`, etc.) | Index builder | Metadata filters and evaluation cases | Filtering and relevance scoring |
-| Result structure (`source`, `results`, scores, IDs) | `VectorDataSource` | Cortex workflow and context formatter | Grounding and empty-result handling |
-| Index-version file | Index builder | Vector query source | Cache invalidation and sparse-index refresh |
-| ChromaDB host/ports and data directories | Docker Compose / environment | Builder and query source | Replica reachability and synchronization |
-| Data-source instance lifecycle | Cortex workflow | In-memory LRU cache | Cross-request cache effectiveness |
+| OpenRouter indexing experiment | Records | Duration |
+|---|---:|---:|
+| Full local | 213 | 13.77 s |
+| Full replica (primary + two copies) | 213 | 31.70 s |
+| Incremental local, unchanged corpus | 213 | 15.83 s |
 
-## Delivery status
+Incremental indexing was 2.06 s slower (14.96%) in this run. Copying, comparison and verification introduce overhead; embedding reuse counts and API savings were not measured. The versioned design avoids deliberately deleting active collections during synchronization, but zero downtime under live traffic was not measured.
 
-| Epic task | Evidence in reviewed source | Current assessment |
-| --- | --- | --- |
-| 3.1 — Embedding model selection | MiniLM configured consistently in builder and query source | Implemented model choice; comparative selection study not included |
-| 3.1 — Hybrid search | Dense, BM25, and RRF modes in `vector_db.py` | Implemented; `rank-bm25` declared as a dependency |
-| 3.1 — Metadata filtering | Local filter evaluation and source collection pruning | Implemented at application level |
-| 3.1 — Chunking | 300/50 chunking, source metadata, incremental indexing | Implemented; configuration is hardcoded |
-| 3.1 — Accuracy/latency evaluation | Evaluation dataset and CLI reporting | Instrumented; measured results not recorded in this document |
-| 3.2 — Scaling patterns | Source-separated collections and replica architecture | Documented prototype design |
-| 3.2 — Sharding/replication evaluation | Multi-instance ChromaDB configuration and index-builder replica synchronization | Replication prototype implemented; sharding study not production routing |
-| 3.2 — Performance benchmarks | Indexing and retrieval benchmark options | Benchmark commands available; outcomes depend on recorded runs |
-| 3.2 — Architecture update | This document and source implementation | Documented |
+### 12. Persistent vector-source lifecycle and LRU caching
 
-## Known limitations
+`WorkflowEngine` maintains a registry of initialized vector sources keyed by source configuration. A lock coordinates acquisition; the source is reused instead of created and closed for each request. Shutdown closes registered sources. The implementation assumes active requests are drained before shutdown.
 
-| Area | Current limitation | Impact / follow-up |
-| --- | --- | --- |
-| Cache lifecycle | Cortex constructs and closes the vector source for each retrieval execution | LRU entries do not persist across ordinary separate chat requests |
-| Index changes | Index-version mismatch invalidates results and currently returns an empty result until refresh/restart | Refresh should be coordinated with indexing and the sparse snapshot |
-| Replica synchronization | Explicit copy/check after indexing, not continuous database replication | Read replicas can be stale between synchronizations |
-| Sharding | Source-based collections and research scripts, not automated production sharding | No demonstrated distributed shard routing or rebalancing |
-| Filtering | Metadata conditions evaluated in application code, not passed as ChromaDB `where` | May require more candidates and memory at larger scale |
-| Configuration | Chunk values are constants; some replica host/port settings are absent from `.env.example` | Environment values do not control all builder settings |
-| Benchmarks | Test harnesses are included without a published benchmark baseline | No performance improvement percentage or throughput SLA is claimed |
-| Test coverage | Cache script prints diagnostics rather than asserting pass/fail | Needs automated regression tests and integration validation |
+The source retains its embedding client, BM25 snapshot and in-memory `cachetools.LRUCache`. Cache capacity defaults to 1,000 entries. Keys include query text, k, candidate count, mode and serialized metadata filter. Cached results are deep-copied; least-recently-used entries are evicted at capacity. Version changes trigger sparse-index refresh and cache invalidation before retrieval. The cache is process-local, not a distributed cache.
+
+| Controlled live cache test | Observed result |
+|---|---:|
+| Average uncached latency (3 misses) | 574.08 ms |
+| Average cached latency (2 hits) | 0.29 ms |
+| Observed reduction | 99.95% |
+| Test hit rate | 40% |
+
+The benchmark results demonstrate the retrieval latency benefits of persistent vector-source reuse and LRU caching. These measurements represent component-level retrieval performance rather than end-to-end chat latency or production cache-hit rates.
+
+### 13. Concurrency and replication benchmarks
+
+**Concurrency method:** OpenRouter embeddings, 213 records, 65 queries per configuration, concurrency 1 and 5, LRU disabled. Measurements include embedding API latency and direct retrieval execution, not full chat sessions.
+
+| Deployment | Concurrency | QPS | Avg (ms) | P95 (ms) | P99 (ms) | Empty/failed |
+|---|---:|---:|---:|---:|---:|---:|
+| Local | 1 | 3.36 | 297.91 | 390.90 | 446.24 | 0 |
+| Local | 5 | 14.94 | 328.64 | 466.05 | 891.64 | 0 |
+| Single replica | 1 | 1.69 | 592.77 | 680.83 | 1119.84 | 0 |
+| Single replica | 5 | 7.71 | 633.99 | 871.13 | 1272.24 | 0 |
+| Two replicas | 1 | 1.76 | 568.20 | 632.60 | 689.33 | 0 |
+| Two replicas | 5 | 8.20 | 599.77 | 729.15 | 1276.58 | 0 |
+
+Two replicas at concurrency 5 improved throughput by 6.36%, reduced average latency by 5.40% and P95 by 16.30% compared with one replica; P99 increased slightly (0.34%). Round-robin routing distributed 33/32 queries across the two replicas at concurrency 5. Local mode achieved the highest absolute throughput; replication did not outperform local storage in this small single-host workload.
+
+**Replication consistency:** The OpenRouter replica generation was checked against both read replicas. All six collection/replica comparisons reported exact matches.
+
+| Collection | Primary count | Replica 8022 count / check ms | Replica 8023 count / check ms |
+|---|---:|---:|---:|
+| Context | 55 | 55 / 304.01 | 55 / 255.68 |
+| Knowledge | 88 | 88 / 303.08 | 88 / 302.53 |
+| Empathy | 70 | 70 / 317.74 | 70 / 306.36 |
+| Total records | 213 | 213 | 213 |
+
+The replication topology maintains 213 logical records and 639 physical active records across three instances. The six consistency checks averaged 298.23 ms, representing collection consistency-check duration rather than query latency or synchronization duration. These results represent point-in-time consistency verification.
+
+## Runtime dependencies and integration
+
+### 14. Runtime dependencies and optional ML packages
+
+`requirements.txt` includes `rank-bm25` and `cachetools` alongside the standard ChromaDB and LangChain dependencies. `requirements-local.txt` includes the standard requirements plus `sentence-transformers` and `langchain-huggingface`. PyTorch is a transitive dependency of the local ML stack. The shared embedding factory imports Hugging Face only for the `huggingface` provider and reports installation guidance if unavailable.
+
+### 15. Environment configuration and release governance
+
+| Variable | Default / purpose |
+|---|---|
+| `EMBEDDING_PROVIDER` | `openrouter` |
+| `EMBEDDING_MODEL` | Provider-specific default when unset |
+| `OPENROUTER_API_KEY` / `OPENAI_API_KEY` | Required for selected cloud provider; never commit real keys |
+| `CHROMA_DB_DIR` | `chroma_db` |
+| `CHROMA_COLLECTION_NAME` | `zoe_knowledge` (legacy compatibility; managed collection bases are fixed) |
+| `ZOE_CHROMA_MODE` | `local`; set `replica` to opt in |
+| `ZOE_CHROMA_HOST` | `localhost` |
+| `ZOE_CHROMA_PRIMARY_PORT` | `8020` |
+| `ZOE_CHROMA_READ1_PORT` / `ZOE_CHROMA_READ2_PORT` | `8022` / `8023` |
+| `ZOE_CHROMA_READ_PORTS` | Optional comma-separated override of read ports |
+| `ZOE_INDEX_VERSION_FILE` | `agents/zoe/data/index_version.txt` (mode suffix appended) |
+| `ZOE_RETRIEVAL_CACHE_ENABLED` | `true` |
+| `ZOE_RETRIEVAL_CACHE_SIZE` | `1000` |
+| `BATCH_INDEX_SIZE` | `25` |
+| `MAX_EMPATHY_EXAMPLES` | `500` |
+| `CONTEXT_TXT_PATH` / `KNOWLEDGE_JSON_PATH` / `EMPATHY_CSV_PATH` | Source file paths listed in section 2 |
+
+The `.env.example` and `docs/release/environment-contract.json` files define the environment configuration for Epic 3 in alignment with the release governance requirements introduced in PR #88. The configuration supports embedding provider selection, local and replica deployment modes, index-version management and retrieval caching. Independent embedding model experiments use separate index directories and manifest paths to maintain embedding compatibility.
+
+### 16. Files changed and integration dependencies
+
+| Path | Responsibility |
+|---|---|
+| `backend/brain/data_sources/vector_db.py` | Dense/BM25/RRF, filters, routing, refresh and cache |
+| `backend/brain/data_sources/embedding_config.py` | Shared provider factory and manifest compatibility |
+| `backend/agents/zoe/utils/knowledge_index_builder.py` | Ingestion, versioned indexing, synchronization and CLI |
+| `backend/brain/cortex/workflow_engine.py` | Persistent vector-source registry and shutdown |
+| `backend/plugins/zoe_agent.py` | Mode-aware data-source configuration |
+| `backend/requirements.txt`, `backend/requirements-local.txt` | Standard and optional dependencies |
+| `backend/.env.example`, `docs/release/environment-contract.json` | Configuration and governance |
+| `backend/docker-compose.replication.yml` | Pinned primary/read-replica topology |
+| `backend/brain/data_sources/evaluation_queries.json` | 65-query evaluation cases |
+| `backend/tests/test_lru_cache.py` | Mocked and live cache/filter/refresh tests |
+| `backend/sharding.py`, `backend/replication.py` | Standalone research scripts |
+| `backend/docs/EPIC_3_RETRIEVAL_ARCHITECTURE.md` | Architecture and evaluation reference |
+
+Epic 3 integrates with the existing Cortex workflow, Zoe agent configuration, shared provider interfaces, resilience mechanisms, guardrails and evaluation framework. The implementation preserves existing shared component functionality while aligning embedding configuration with PR #92 and environment configuration with the release governance requirements introduced in PR #88.
+
+## Delivery status and remaining work
+
+### 17. US3.1 and US3.2 delivery status
+
+| Story | Delivered locally | Evidence |
+|---|---|---|
+| US3.1 | Knowledge ingestion, corrected empathy responses, shared embeddings, hybrid ranking, native filtering and comparative evaluation | 213 records, 65-query harness, 100% filtered metadata compliance, 70/70 populated empathy responses per replica instance |
+| US3.2 | Local/replica modes, sharding research, versioned replication, incremental indexing, persistent source reuse and LRU | Three-strategy partitioning study, six consistency checks, concurrency 1/5 measurements, cache and lifecycle verification |
+| Cross-cutting | CLI automation, dependency separation, image pinning, environment contract and pytest coverage | Six passing tests (five mocked, one live); three pinned containers; 16/16 selected variables present |
 
 
-## Future Enhancements
+### 18. Known limitations and future enhancements
 
-The following enhancements can further improve the scalability, reliability, and retrieval performance of the existing Epic 3 implementation.
+**Known limitations**
 
-1. **Automated ChromaDB Replication and Failover**
-   - Extend the current multi-instance ChromaDB setup with automated replica synchronization and health monitoring.
-   - Introduce failover mechanisms to maintain retrieval availability when a primary or read replica becomes unavailable.
+- Retrieval and scaling evaluations use a limited knowledge corpus and a single-host experimental environment. The sharding study uses synthetic data expansion and precomputed embeddings.
+- Replication is application-managed through the index builder rather than continuous native database replication.
+- Automatic replica failover and cross-host manifest distribution are not currently implemented.
+- Previous index generations are retained, requiring generation retention and storage management policies.
+- LRU caching and BM25 indexes are process-local rather than distributed across backend instances.
+- Retrieval evaluation measures expected retrieval matches rather than generated-answer correctness.
+- Benchmark results represent the evaluated environment and do not establish production-scale throughput or zero-downtime guarantees.
 
-2. **Persistent and Cross-Request Caching**
-   - Extend the existing LRU caching implementation to retain frequently accessed retrieval results across independent requests and backend restarts.
-   - Evaluate Redis or another shared caching solution for deployments involving multiple backend instances.
+**Future enhancements**
 
-3. **Retrieval Performance Optimization**
-   - Expand benchmarking to evaluate retrieval latency, accuracy, and throughput under larger datasets and concurrent workloads.
-   - Fine-tune hybrid search ranking, embedding configurations, and indexing strategies based on evaluation results.
+- Workload-aware selection between local and replica deployment modes.
+- Dynamic replica scaling, adaptive read routing and concurrency management.
+- Automated replica synchronization, health monitoring and failover mechanisms.
+- Automated index-generation retention and cleanup policies.
+- Scheduled or event-driven incremental indexing.
+- Larger-scale and multi-node performance evaluations.
+- Extended end-to-end retrieval and regression coverage.
 
-
-**Validation scope:** The repository includes local retrieval and cache diagnostics. Production failover, cross-request cache reuse, and performance targets require separate end-to-end validation.
+These enhancements are future work, not claims of implemented automatic scaling or failover.

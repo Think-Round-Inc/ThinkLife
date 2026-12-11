@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zoe indexing: MiniLM 300/50, three logical collections, two read replicas.
+"""Zoe indexing: Configurable embeddings, 300/50, three logical collections, local or replica ChromaDB.
 Run from backend: python -m agents.zoe.utils.knowledge_index_builder
 """
 import argparse
@@ -8,35 +8,47 @@ import json
 import os
 import time
 import uuid
-from collections import defaultdict
 from pathlib import Path
 import chromadb
 import pandas as pd
 from dotenv import load_dotenv
 from langchain_core.documents import Document
-from langchain_huggingface import HuggingFaceEmbeddings
-load_dotenv()
-CONTEXT_PATH = os.getenv('CONTEXT_TXT_PATH', 'data/context.txt')
-KNOWLEDGE_JSON_PATH = os.getenv('KNOWLEDGE_JSON_PATH', 'data/knowledge_base.json')
-EMPATHY_CSV_PATH = os.getenv('EMPATHY_CSV_PATH', 'data/empathetic_dialogues_train.csv')
-CHROMA_DB_DIR = os.getenv('CHROMA_DB_DIR', 'agents/zoe/chroma_db')
+from brain.data_sources.embedding_config import (
+    resolve_embedding_config, create_embeddings, read_manifest, compatible, write_manifest,
+)
+BACKEND_DIR = Path(__file__).resolve().parents[3]
+load_dotenv(BACKEND_DIR / '.env')
+CONTEXT_PATH = BACKEND_DIR / Path(os.getenv('CONTEXT_TXT_PATH', 'data/context.txt')).expanduser()
+KNOWLEDGE_JSON_PATH = BACKEND_DIR / Path(os.getenv('KNOWLEDGE_JSON_PATH', 'data/knowledge_base.json')).expanduser()
+EMPATHY_CSV_PATH = BACKEND_DIR / Path(os.getenv('EMPATHY_CSV_PATH', 'data/empathetic_dialogues_train.csv')).expanduser()
+CHROMA_MODE = os.getenv('ZOE_CHROMA_MODE', 'local').strip().lower()
+CHROMA_DB_DIR = (BACKEND_DIR / Path(os.getenv('CHROMA_DB_DIR', 'chroma_db')).expanduser()).resolve()
 CHROMA_COLLECTION_NAME = os.getenv('CHROMA_COLLECTION_NAME', 'zoe_knowledge')  # legacy compatibility
 MAX_EMPATHY_EXAMPLES = int(os.getenv('MAX_EMPATHY_EXAMPLES', '500'))
 BATCH_SIZE = int(os.getenv('BATCH_INDEX_SIZE', '25'))
 CHUNK_SIZE = 300
 CHUNK_OVERLAP = 50
-EMBEDDING_MODEL = 'sentence-transformers/all-MiniLM-L6-v2'
+EMBEDDING_PROVIDER, EMBEDDING_MODEL = resolve_embedding_config()
 COLLECTION_NAMES = {'context': 'zoe_context', 'knowledge': 'zoe_knowledge_shard', 'empathy': 'zoe_empathy'}
-PRIMARY_PORT = int(os.getenv('ZOE_CHROMA_PRIMARY_PORT', '8020'))
-REPLICA_PORTS = (int(os.getenv('ZOE_CHROMA_READ1_PORT', '8022')),
-                 int(os.getenv('ZOE_CHROMA_READ2_PORT', '8023')))
+PRIMARY_PORT = None
+REPLICA_PORTS = ()
+if CHROMA_MODE == 'replica':
+    PRIMARY_PORT = int(os.getenv('ZOE_CHROMA_PRIMARY_PORT', '8020'))
+    port_setting = os.getenv('ZOE_CHROMA_READ_PORTS')
+    REPLICA_PORTS = (tuple(int(p.strip()) for p in port_setting.split(',') if p.strip())
+                     if port_setting else
+                     (int(os.getenv('ZOE_CHROMA_READ1_PORT', '8022')),
+                      int(os.getenv('ZOE_CHROMA_READ2_PORT', '8023'))))
 CHROMA_HOST = os.getenv('ZOE_CHROMA_HOST', 'localhost')
-INDEX_VERSION_FILE = Path(os.getenv('ZOE_INDEX_VERSION_FILE', 'agents/zoe/data/index_version.txt'))
+INDEX_VERSION_FILE = BACKEND_DIR / Path(os.getenv('ZOE_INDEX_VERSION_FILE', 'agents/zoe/data/index_version.txt')).expanduser()
+INDEX_VERSION_FILE = INDEX_VERSION_FILE.with_name(INDEX_VERSION_FILE.name + '.' + CHROMA_MODE)
+def collection_name(name, version):
+    return f'{name}_{version}' if version else name
 _embeddings = None
 def get_embeddings():
     global _embeddings
     if _embeddings is None:
-        _embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
+        _embeddings = create_embeddings(EMBEDDING_PROVIDER, EMBEDDING_MODEL)
     return _embeddings
 def safe_text(value):
     return '' if pd.isna(value) else str(value).strip()
@@ -82,7 +94,7 @@ def load_empathy_docs(path=EMPATHY_CSV_PATH, max_examples=MAX_EMPATHY_EXAMPLES):
         content = (f"Emotion: {emotion}\n"
                    f"Situation: {safe_text(row.get('situation', ''))}\n"
                    f"Dialogue: {safe_text(row.get('empathetic_dialogues', ''))}\n"
-                   f"Agent Response: {safe_text(row.get('labels', ''))}")
+                   f"Agent Response: {safe_text(row.get('response', ''))}")
         docs.append(Document(page_content=content, metadata={
             'source': 'empathetic_dialogues', 'source_type': 'empathy',
             'emotion': emotion, 'parent_id': f'empathy:{i}',
@@ -101,20 +113,25 @@ def client_at(port):
     client = chromadb.HttpClient(host=CHROMA_HOST, port=port)
     client.heartbeat()
     return client
+def get_index_client():
+    if CHROMA_MODE == 'local':
+        client = chromadb.PersistentClient(path=str(CHROMA_DB_DIR))
+        client.heartbeat()
+        return client
+    if CHROMA_MODE == 'replica':
+        return client_at(PRIMARY_PORT)
+    raise ValueError(f'Unsupported ChromaDB mode: {CHROMA_MODE}')
+
+
 def get_collection(source_type='knowledge'):
     """Legacy two-value return, now points to the primary source-specific shard."""
-    client = client_at(PRIMARY_PORT)
-    return client, client.get_or_create_collection(name=COLLECTION_NAMES[source_type])
+    client = get_index_client()
+    return client, client.get_collection(name=collection_name(COLLECTION_NAMES[source_type], active_version()))
 def embed_documents(texts):
     return get_embeddings().embed_documents(texts)
 def remove_existing_database():
-    """Delete only the three managed primary shards, never unrelated collections."""
-    client = client_at(PRIMARY_PORT)
-    names = {x if isinstance(x, str) else x.name for x in client.list_collections()}
-    for name in COLLECTION_NAMES.values():
-        if name in names:
-            client.delete_collection(name=name)
-def _write_batches(collection, documents, batch_size, *, upsert=False):
+    raise RuntimeError('Destructive removal disabled; use full_rebuild() to switch generations')
+def _write_batches(collection, documents, batch_size, *, dimensions=None, upsert=False):
     if batch_size <= 0:
         raise ValueError('Batch size must be positive')
     total = 0
@@ -122,6 +139,8 @@ def _write_batches(collection, documents, batch_size, *, upsert=False):
         group = documents[offset:offset + batch_size]
         ids, texts, metadata = prepare_documents(group)
         vectors = embed_documents(texts)
+        if len(vectors) != len(texts) or any(not v or (dimensions is not None and len(v) != dimensions) for v in vectors):
+            raise RuntimeError('Invalid embedding batch or dimensions')
         operation = collection.upsert if upsert else collection.add
         operation(ids=ids, documents=texts, metadatas=metadata, embeddings=vectors)
         total += len(group)
@@ -159,61 +178,44 @@ def _signature(data):
     payload = json.dumps(sorted(entries, key=lambda x: x[0]), sort_keys=True,
                          ensure_ascii=False, separators=(',', ':'))
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
-def publish_index_version():
-    """Atomically signal retrieval processes to invalidate their LRU caches.
-
-    Call only after every read replica has passed synchronization checks.
-    The cache itself is owned by VectorDataSource, not this indexing process.
-    """
-    INDEX_VERSION_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temporary = INDEX_VERSION_FILE.with_name(INDEX_VERSION_FILE.name + '.tmp')
-    new_version = uuid.uuid4().hex
-    temporary.write_text(new_version, encoding='utf-8')
-    os.replace(temporary, INDEX_VERSION_FILE)
-    print(f'Published index version {new_version}; retrieval LRU caches will invalidate.')
-    return new_version
+def active_version():
+    manifest = read_manifest(INDEX_VERSION_FILE)
+    return manifest['version'] if manifest else None
 
 
-def sync_replicas(benchmark=False):
-    """Full-copy synchronization; replicas are NOT continuously replicated."""
-    print_header('SYNCHRONIZING READ REPLICAS')
-    primary = client_at(PRIMARY_PORT)
-    sources = {}
-    for source, name in COLLECTION_NAMES.items():
-        col = primary.get_collection(name=name)
-        data = _fetch_all(col, include=('documents', 'metadatas', 'embeddings'))
-        sources[source] = (data, _signature(data))
-    for port in REPLICA_PORTS:
-        replica_start = time.perf_counter()
-        replica = client_at(port)
-        for source, name in COLLECTION_NAMES.items():
-            data, expected_hash = sources[source]
-            # Recreate only our managed collection on the replica.
-            names = {x if isinstance(x, str) else x.name for x in replica.list_collections()}
-            if name in names:
-                replica.delete_collection(name=name)
-            target = replica.get_or_create_collection(name=name)
-            for offset in range(0, len(data['ids']), BATCH_SIZE):
-                end = offset + BATCH_SIZE
-                target.add(ids=data['ids'][offset:end],
-                           documents=data['documents'][offset:end],
-                           metadatas=data['metadatas'][offset:end],
-                           embeddings=data['embeddings'][offset:end])
-            actual = _fetch_all(target, include=('documents', 'metadatas', 'embeddings'))
-            if len(actual['ids']) != len(data['ids']) or _signature(actual) != expected_hash:
-                raise RuntimeError(f'Replica validation FAILED on port {port}: {name}')
-            print(f'Replica {port} | {name}: {len(actual["ids"])} | content check PASS')
-        if benchmark:
-            print(f'Replica {port} sync + validation: {time.perf_counter() - replica_start:.2f}s')
-    print('Both read replicas synchronized and validated.')
-    # Only publish after both replicas have passed content validation.
-    publish_index_version()
-def verify_index(collection=None):
+def publish_index_version(version, dimensions):
+    return write_manifest(INDEX_VERSION_FILE, version, EMBEDDING_PROVIDER, EMBEDDING_MODEL, dimensions)
+
+def _copy_records(target, data):
+    for offset in range(0, len(data['ids']), BATCH_SIZE):
+        end = offset + BATCH_SIZE
+        target.add(ids=data['ids'][offset:end], documents=data['documents'][offset:end],
+                   metadatas=data['metadatas'][offset:end], embeddings=data['embeddings'][offset:end])
+    actual = _fetch_all(target, include=('documents', 'metadatas', 'embeddings'))
+    if _signature(actual) != _signature(data):
+        raise RuntimeError(f'Copy validation failed: {target.name}')
+
+def sync_replicas(benchmark=False, version=None):
+    if CHROMA_MODE != 'replica' or not version:
+        raise RuntimeError('Replica synchronization requires an unpublished generation')
+    primary = get_index_client()
+    for name in COLLECTION_NAMES.values():
+        name = collection_name(name, version)
+        data = _fetch_all(primary.get_collection(name=name), include=('documents', 'metadatas', 'embeddings'))
+        for port in REPLICA_PORTS:
+            start = time.perf_counter()
+            target = client_at(port).create_collection(name=name)
+            _copy_records(target, data)
+            print(f'Replica {port} | {name}: {target.count()} | content check PASS')
+            if benchmark:
+                print(f'Sync + validation: {time.perf_counter()-start:.2f}s')
+
+def verify_index(collection=None, version=None):
     if collection is not None:
         collections = [collection]
     else:
-        client = client_at(PRIMARY_PORT)
-        collections = [client.get_collection(name=n) for n in COLLECTION_NAMES.values()]
+        client = get_index_client()
+        collections = [client.get_collection(name=collection_name(n, version or active_version())) for n in COLLECTION_NAMES.values()]
     total = 0
     for col in collections:
         count = col.count()
@@ -232,41 +234,66 @@ def validate_configuration():
         raise ValueError('Invalid batch size or empathy limit')
     if len(set(COLLECTION_NAMES.values())) != 3:
         raise ValueError('Collection names must be unique')
-    if len({PRIMARY_PORT, *REPLICA_PORTS}) != 3:
-        raise ValueError('Primary and replica ports must differ')
+    if CHROMA_MODE not in ('local', 'replica'):
+        raise ValueError(f'Unsupported ChromaDB mode: {CHROMA_MODE}')
+    if CHROMA_MODE == 'replica':
+        ports = (PRIMARY_PORT, *REPLICA_PORTS)
+        if not REPLICA_PORTS or len(set(ports)) != len(ports) or any(not 1 <= p <= 65535 for p in ports):
+            raise ValueError('Primary and replica ports must be unique and valid')
     return True
-def _rebuild(batch_size, benchmark=False):
+def _rebuild(batch_size, benchmark=False, incremental=False):
+    INDEX_VERSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lock = INDEX_VERSION_FILE.with_name(INDEX_VERSION_FILE.name + '.lock')
+    with lock.open('x'):
+        pass
+    try:
+        return _build_generation(batch_size, benchmark, incremental)
+    finally:
+        lock.unlink()
+
+def _build_generation(batch_size, benchmark=False, incremental=False):
     validate_configuration()
-    pipeline_start = time.perf_counter()
+    start = time.perf_counter()
     docs = load_all_documents()
-    load_seconds = time.perf_counter() - pipeline_start
-    if not docs or any(not group for group in _group(docs).values()):
+    grouped = _group(docs)
+    if any(not group for group in grouped.values()):
         raise ValueError('Each source must have documents; refusing rebuild')
     prepare_documents(docs)
-    get_embeddings()
-    primary = client_at(PRIMARY_PORT)
-    start = time.perf_counter()
-    for source, group in _group(docs).items():
-        shard_start = time.perf_counter()
-        name = COLLECTION_NAMES[source]
-        existing = {x if isinstance(x, str) else x.name for x in primary.list_collections()}
-        if name in existing:
-            primary.delete_collection(name=name)
-        col = primary.get_or_create_collection(name=name)
-        _write_batches(col, group, batch_size)
-        if benchmark:
-            elapsed = time.perf_counter() - shard_start
-            print(f"{name}: {elapsed:.2f}s | {len(group)/max(elapsed, 1e-9):.1f} docs/s (embedding + writes)")
-    index_seconds = time.perf_counter() - start
-    verify_index()
-    sync_start = time.perf_counter()
-    sync_replicas(benchmark=benchmark)
-    sync_seconds = time.perf_counter() - sync_start
-    if benchmark:
-        print(f"BENCHMARK | load={load_seconds:.2f}s | primary={index_seconds:.2f}s "
-              f"| sync+validation={sync_seconds:.2f}s | total={time.perf_counter()-pipeline_start:.2f}s")
-    print(f'Indexed {len(docs)} chunks in {time.perf_counter() - start:.2f}s (includes synchronization)')
-    return len(docs)
+    primary = get_index_client()
+    manifest = read_manifest(INDEX_VERSION_FILE)
+    previous = manifest['version'] if manifest else None
+    dimensions = len(get_embeddings().embed_query('embedding dimension check'))
+    if not dimensions:
+        raise RuntimeError('Embedding provider returned an empty vector')
+    if incremental and not compatible(manifest, EMBEDDING_PROVIDER, EMBEDDING_MODEL, dimensions):
+        print('No compatible previous generation; performing full rebuild')
+        incremental = False
+    version = uuid.uuid4().hex
+    existing_names = {x if isinstance(x, str) else x.name for x in primary.list_collections()}
+    changed_total = 0
+    for source, group in grouped.items():
+        base = COLLECTION_NAMES[source]
+        old_name = collection_name(base, previous)
+        target = primary.create_collection(name=collection_name(base, version))
+        changed = group
+        if incremental and old_name in existing_names:
+            old = _fetch_all(primary.get_collection(name=old_name), include=('documents', 'metadatas', 'embeddings'))
+            deleted, changed = _changed_documents(group, old)
+            excluded = set(deleted) | {generate_document_id(d.metadata['source_key']) for d in changed}
+            keep = [i for i, doc_id in enumerate(old['ids']) if doc_id not in excluded]
+            _copy_records(target, {key: [values[i] for i in keep] for key, values in old.items()})
+        _write_batches(target, changed, batch_size, dimensions=dimensions)
+        ids, texts, metadata = prepare_documents(group)
+        actual = _fetch_all(target, include=('documents', 'metadatas'))
+        if dict(zip(actual['ids'], zip(actual['documents'], actual['metadatas']))) != dict(zip(ids, zip(texts, metadata))):
+            raise RuntimeError(f'Index validation failed: {target.name}')
+        changed_total += len(changed)
+    verify_index(version=version)
+    if CHROMA_MODE == 'replica':
+        sync_replicas(benchmark=benchmark, version=version)
+    publish_index_version(version, dimensions)
+    print(f'Published {version}; indexed {len(docs)} chunks in {time.perf_counter()-start:.2f}s')
+    return changed_total if incremental else len(docs)
 def full_rebuild(benchmark=False):
     print_header('FULL REBUILD: THREE COLLECTIONS')
     return _rebuild(BATCH_SIZE, benchmark=benchmark)
@@ -276,9 +303,15 @@ def get_batch_size():
         return int(raw) if raw and int(raw) > 0 else BATCH_SIZE
     except ValueError:
         return BATCH_SIZE
-def batch_indexing(benchmark=False):
+def batch_indexing(benchmark=False, batch_size=None):
     print_header('BATCH INDEXING: THREE COLLECTIONS')
-    return _rebuild(get_batch_size(), benchmark=benchmark)
+
+    if batch_size is None:
+        batch_size = get_batch_size()
+    if batch_size <= 0:
+        raise ValueError('Batch size must be greater than zero')
+
+    return _rebuild(batch_size, benchmark=benchmark)
 def _changed_documents(documents, existing):
     old = {doc_id: (text, metadata) for doc_id, text, metadata in zip(
         existing['ids'], existing['documents'], existing['metadatas'])}
@@ -288,37 +321,16 @@ def _changed_documents(documents, existing):
                if doc_id not in old or old[doc_id] != (doc.page_content, doc.metadata)]
     return deleted, changed
 def incremental_indexing(benchmark=False):
-    print_header('INCREMENTAL INDEXING: THREE COLLECTIONS')
-    start = time.perf_counter()
-    validate_configuration()
-    docs = load_all_documents()
-    if not docs or any(not group for group in _group(docs).values()):
-        raise ValueError('Each source must have documents; refusing incremental indexing')
-    prepare_documents(docs)
-    primary = client_at(PRIMARY_PORT)
-    changed_total = 0
-    for source, group in _group(docs).items():
-        col = primary.get_or_create_collection(name=COLLECTION_NAMES[source])
-        existing = _fetch_all(col, include=('documents', 'metadatas'))
-        deleted, changed = _changed_documents(group, existing)
-        print(f'{source}: changed={len(changed)}, deleted={len(deleted)}')
-        if changed:
-            _write_batches(col, changed, BATCH_SIZE, upsert=True)
-        for offset in range(0, len(deleted), BATCH_SIZE):
-            col.delete(ids=deleted[offset:offset + BATCH_SIZE])
-        changed_total += len(changed)
-    verify_index()
-    sync_start = time.perf_counter()
-    sync_replicas(benchmark=benchmark)
-    if benchmark:
-        print(f"BENCHMARK | changed={changed_total} | sync+validation={time.perf_counter()-sync_start:.2f}s "
-              f"| total={time.perf_counter()-start:.2f}s")
-    return changed_total
+    return _rebuild(BATCH_SIZE, benchmark=benchmark, incremental=True)
 def print_configuration():
-    print(f'Embedding: {EMBEDDING_MODEL}')
+    print(f'Embedding: {EMBEDDING_PROVIDER}/{EMBEDDING_MODEL}')
     print(f'Chunking: fixed {CHUNK_SIZE} characters / {CHUNK_OVERLAP} overlap')
-    print(f'Primary: {CHROMA_HOST}:{PRIMARY_PORT}')
-    print(f'Replicas: {REPLICA_PORTS}')
+    print(f'Chroma mode: {CHROMA_MODE}')
+    if CHROMA_MODE == 'local':
+        print(f'Local directory: {CHROMA_DB_DIR}')
+    else:
+        print(f'Primary: {CHROMA_HOST}:{PRIMARY_PORT}')
+        print(f'Replicas: {REPLICA_PORTS}')
     print(f'Collections: {COLLECTION_NAMES}')
 def build_chroma_index():
     return full_rebuild()
@@ -333,6 +345,23 @@ def choose_indexing_mode(benchmark=False):
         return None
     return choices[choice](benchmark=benchmark)
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--benchmark', action='store_true', help='Print indexing and synchronization timings')
-    choose_indexing_mode(benchmark=parser.parse_args().benchmark)
+    parser = argparse.ArgumentParser(description='Zoe Knowledge Index Builder')
+    parser.add_argument('--mode', choices=['full', 'batch', 'incremental'],
+                        help='Indexing mode for non-interactive execution')
+    parser.add_argument('--batch-size', type=int, help='Batch size for batch indexing')
+    parser.add_argument('--benchmark', action='store_true', help='Print indexing timings')
+    args = parser.parse_args()
+    if args.batch_size is not None:
+        if args.batch_size <= 0:
+            parser.error('--batch-size must be greater than zero')
+        if args.mode != 'batch':
+            parser.error('--batch-size requires --mode batch')
+    if args.mode is None:
+        choose_indexing_mode(benchmark=args.benchmark)
+    else:
+        print_configuration()
+        if args.mode == 'batch':
+            batch_indexing(benchmark=args.benchmark, batch_size=args.batch_size or BATCH_SIZE)
+        else:
+            modes = {'full': full_rebuild, 'incremental': incremental_indexing}
+            modes[args.mode](benchmark=args.benchmark)
