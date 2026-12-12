@@ -479,12 +479,30 @@ def test_sse_endpoint_streams_multiple_chunks_then_done(monkeypatch):
 
 def test_sse_endpoint_reports_error_frame_on_provider_failure(monkeypatch):
     """
-    No provider credentials configured in the test environment -> the
-    provider fails to initialize inside managed_provider, which should
-    surface as a single 'error' SSE frame (200 status - SSE can't change the
-    status code after streaming has started), not an unhandled 500.
+    Simulate provider initialization failure independently of credentials.
+    The failure must surface as a single error SSE frame with HTTP 200,
+    rather than an unhandled HTTP 500.
     """
     import main
+    import brain.providers as providers_pkg
+
+    class FailingProvider:
+        name = "openai"
+
+        def __init__(self):
+            self.initialize = AsyncMock(return_value=False)
+            self.close = AsyncMock()
+
+        async def health_check(self):
+            return {"healthy": True}
+
+    provider = FailingProvider()
+
+    monkeypatch.setattr(
+        providers_pkg,
+        "create_provider",
+        lambda t, c: provider,
+    )
 
     with TestClient(main.app) as client:
         with client.stream("POST", "/api/zoe/chat/stream", json={"message": "hi"}) as r:
@@ -494,6 +512,11 @@ def test_sse_endpoint_reports_error_frame_on_provider_failure(monkeypatch):
     assert len(frames) == 1
     assert frames[0]["type"] == "error"
     assert frames[0]["error"]
+    assert frames[0]["error"] == (
+        "Unable to complete the response safely. Please try again later."
+    )
+    provider.initialize.assert_awaited()
+    provider.close.assert_awaited()
 
 
 def test_sse_endpoint_rejects_ace_score_restricted_chat():

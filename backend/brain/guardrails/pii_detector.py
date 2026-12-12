@@ -5,26 +5,27 @@ import re
 
 logger = logging.getLogger(__name__)
 
+# Share one lazily initialized Presidio analyzer per process.
+_shared_analyzer = None
+_analyzer_init_lock = Lock()
+_analyzer_use_lock = Lock()
+
 
 class PIIDetector:
     """Detect and redact sensitive personal information."""
 
-    def __init__(self):
-        # Initialize Presidio only when redaction is needed.
-        self.analyzer = None
-        self._analyzer_lock = Lock()
-
     def _get_analyzer(self):
-        """Initialize the analyzer lazily and reuse it."""
+        """Initialize and reuse the process-wide analyzer."""
+        global _shared_analyzer
 
-        if self.analyzer is None:
-            with self._analyzer_lock:
-                if self.analyzer is None:
+        if _shared_analyzer is None:
+            with _analyzer_init_lock:
+                if _shared_analyzer is None:
                     from presidio_analyzer import AnalyzerEngine
 
-                    self.analyzer = AnalyzerEngine()
+                    _shared_analyzer = AnalyzerEngine()
 
-        return self.analyzer
+        return _shared_analyzer
 
     @staticmethod
     def _is_crisis_text_line_false_positive(
@@ -160,11 +161,12 @@ class PIIDetector:
                 "UK_NHS",
             ]
 
-            results = analyzer.analyze(
-                text=text,
-                language="en",
-                entities=sensitive_entities,
-            )
+            with _analyzer_use_lock:
+                results = analyzer.analyze(
+                    text=text,
+                    language="en",
+                    entities=sensitive_entities,
+                )
 
             priority = {
                 "US_BANK_NUMBER": 100,

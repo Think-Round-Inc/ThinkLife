@@ -103,6 +103,39 @@ def test_restricted_tool_denied_before_execution(engine):
     create_tool.assert_not_called()
 
 
+def test_anonymous_tool_denied_before_execution(engine):
+    state = {
+        "request": make_request(False, []),
+        "specs": SimpleNamespace(
+            tools=[
+                SimpleNamespace(
+                    name="tavily_search",
+                    enabled=True,
+                )
+            ]
+        ),
+        "execution_steps": [],
+        "tool_results": [],
+        "errors": [],
+    }
+
+    with patch("brain.tools.create_tool") as create_tool:
+        result = asyncio.run(
+            engine._execute_tools_node(state)
+        )
+
+    assert result["errors"] == []
+    assert len(result["tool_results"]) == 1
+
+    tool_result = result["tool_results"][0]
+
+    assert tool_result["tool"] == "tavily_search"
+    assert tool_result["status"] == "denied"
+    assert tool_result["error"] == "Access denied by RBAC"
+
+    create_tool.assert_not_called()
+
+
 @pytest.fixture(scope="module")
 def security():
     return SecurityManager()
