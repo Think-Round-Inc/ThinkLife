@@ -425,10 +425,19 @@ def test_execute_tools_node_retries_transient_tool_failures(monkeypatch):
         monkeypatch.setattr(get_tool_registry(), "check_tool_available", lambda name: True)
 
         engine = WorkflowEngine()
+        monkeypatch.setitem(
+            engine.rbac_manager.role_tool_permissions,
+            "thinklife_user",
+            ["flaky_tool"],
+        )
         state = {
             "request": BrainRequest(
                 id="t-tool-retry", application="general", message="hi",
-                user_context=UserContext(user_id="u", session_id="s", is_authenticated=False),
+                user_context=UserContext(
+                    user_id="u", session_id="s",
+                    is_authenticated=True,
+                    roles=["thinklife_user"],
+                ),
             ),
             "specs": type("Specs", (), {"tools": [ToolSpec(name="flaky_tool", enabled=True)]})(),
             "execution_steps": [], "errors": [], "tool_results": [],

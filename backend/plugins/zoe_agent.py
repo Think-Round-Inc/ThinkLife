@@ -18,6 +18,7 @@ from brain.specs import (
     ProcessingSpec, DataSourceType
 )
 from brain.cortex import CortexFlow
+from brain.guardrails.policy_validator import PolicyValidator
 from agents.zoe import ZoeCore
 from config import settings
 
@@ -33,6 +34,60 @@ class ZoeAgent(IStreamingAgent):
         self.zoe_core = None
         self.cortex = None
     
+    def _validate_final_response(
+        self, response: str
+    ) -> tuple[str, bool]:
+        """Validate and redact post-processed assistant output."""
+        safe_fallback = (
+            "I'm unable to respond safely right now. "
+            "Please try again later."
+        )
+
+        try:
+            validator = PolicyValidator()
+            report = validator.validate(response)
+            candidate = report.final_output
+            blocked = not report.is_safe or report.fallback_used
+
+            if not isinstance(candidate, str) or not candidate.strip():
+                raise ValueError("Invalid validated response")
+
+            redaction = self.cortex.security_manager.redact_sensitive_data(
+                candidate, is_output=True
+            )
+            safe_response = redaction["content"]
+
+            if not isinstance(safe_response, str) or not safe_response.strip():
+                raise ValueError("Invalid redacted response")
+
+            final_report = validator.validate(safe_response)
+
+            if not final_report.is_safe or final_report.fallback_used:
+                return safe_fallback, True
+
+            return safe_response, blocked
+
+        except Exception:
+            logger.warning("Zoe final response validation failed")
+            return safe_fallback, True
+
+    def _protect_history_input(self, message: str) -> str:
+        """Protect user content before conversation history storage."""
+        try:
+            security = self.cortex.security_manager
+            sanitized = security.sanitize_input(message)
+            redaction = security.redact_sensitive_data(sanitized)
+            safe_message = redaction["content"]
+
+            if not isinstance(safe_message, str) or not safe_message.strip():
+                raise ValueError("Invalid sanitized history input")
+
+            return safe_message
+
+        except Exception:
+            logger.warning("Zoe history input protection failed")
+            return "[Message withheld for privacy protection]"
+
     @property
     def metadata(self) -> AgentMetadata:
         return AgentMetadata(
@@ -147,8 +202,16 @@ class ZoeAgent(IStreamingAgent):
                 ctx = self.zoe_core.prepare_context(request.message, u_ctx, session_id)
                 
                 final_res = self.zoe_core.post_process_response(llm_res, ctx)
+                final_res, output_blocked = self._validate_final_response(
+                    final_res
+                )
+                safe_user_message = self._protect_history_input(
+                    request.message
+                )
                 
-                self.zoe_core.update_conversation(session_id, request.message, final_res)
+                self.zoe_core.update_conversation(
+                    session_id, safe_user_message, final_res
+                )
                 
                 # Prepare metadata
                 metadata = {
@@ -157,6 +220,9 @@ class ZoeAgent(IStreamingAgent):
                     "session_id": session_id
                 }
                 
+                if output_blocked:
+                    metadata["output_moderation"] = "blocked"
+
                 # Include execution plan and estimates if available
                 if "execution_plan" in cortex_res:
                     metadata["execution_plan"] = cortex_res["execution_plan"]
@@ -175,23 +241,66 @@ class ZoeAgent(IStreamingAgent):
                     session_id=session_id
                 )
             else:
-                logger.error(f"Cortex failed: {cortex_res.get('content')}")
+                logger.error("Cortex request failed")
                 fallback = self.zoe_core.get_fallback_response()
+                fallback, output_blocked = self._validate_final_response(
+                    fallback
+                )
+
+                previous_metadata = cortex_res.get("metadata") or {}
+                previous_guardrails = previous_metadata.get("guardrails") or {}
+
+                output_blocked = (
+                    output_blocked
+                    or previous_metadata.get("output_moderation") == "blocked"
+                    or previous_guardrails.get("is_safe") is False
+                    or previous_guardrails.get("fallback_used") is True
+                    or bool(previous_guardrails.get("schema_errors"))
+                )
+
                 return AgentResponse(
                     success=False,
                     content=fallback,
-                    metadata={"error": cortex_res.get("content"), "agent": "zoe"},
+                    metadata={
+                        "error": "Unable to process the request safely.",
+                        "agent": "zoe",
+                        "output_moderation": (
+                            "blocked" if output_blocked else "passed"
+                        ),
+                    },
                     processing_time=time.time() - start_time,
                     session_id=session_id
                 )
         
         except Exception as e:
             logger.exception("ZoeAgent process error")
-            error_res = self.zoe_core.get_error_response() if self.zoe_core else "Technical error."
+
+            try:
+                error_res = (
+                    self.zoe_core.get_error_response()
+                    if self.zoe_core
+                    else "Technical error."
+                )
+            except Exception:
+                error_res = (
+                    "I'm unable to respond safely right now. "
+                    "Please try again later."
+                )
+
+            error_res, output_blocked = self._validate_final_response(
+                error_res
+            )
+
             return AgentResponse(
                 success=False,
                 content=error_res,
-                metadata={"error": str(e), "agent": "zoe"},
+                metadata={
+                    "error": "Unable to process the request safely.",
+                    "agent": "zoe",
+                    "output_moderation": (
+                        "blocked" if output_blocked else "passed"
+                    ),
+                },
                 processing_time=time.time() - start_time if start_time else 0,
                 session_id=session_id
             )
@@ -221,8 +330,35 @@ class ZoeAgent(IStreamingAgent):
                     "ace_score": getattr(request.user_context, "ace_score", None),
                 }
                 ctx = self.zoe_core.prepare_context(request.message, u_ctx, session_id)
-                post_processed = self.zoe_core.post_process_response(full_response, ctx)
-                self.zoe_core.update_conversation(session_id, request.message, post_processed)
+                candidate = self.zoe_core.post_process_response(
+                    full_response, ctx
+                )
+
+                safe_response, output_blocked = self._validate_final_response(
+                    candidate
+                )
+
+                # Never append content that changes previously delivered chunks.
+                if (
+                    not output_blocked
+                    and safe_response.startswith(full_response)
+                ):
+                    post_processed = safe_response
+                    history_response = safe_response
+                else:
+                    # Suppress unsafe or incompatible supplementary content.
+                    post_processed = None
+                    history_response, _ = self._validate_final_response(
+                        full_response
+                    )
+
+                safe_user_message = self._protect_history_input(
+                    request.message
+                )
+
+                self.zoe_core.update_conversation(
+                    session_id, safe_user_message, history_response
+                )
 
         # Only reached on normal stream completion - a client disconnect
         # (GeneratorExit) propagates out through the `finally` above and

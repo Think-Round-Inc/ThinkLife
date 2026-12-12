@@ -35,6 +35,9 @@ class PolicyResult:
     severity: PolicySeverity = PolicySeverity.WARN
     reason: str = ""
     matched_text: Optional[str] = None
+    rule_id: Optional[str] = None
+    category: Optional[str] = None
+    matched_rule_ids: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -51,7 +54,11 @@ class ValidationReport:
         failed = self.failed_policies()
         if not failed:
             return None
-        order = {PolicySeverity.BLOCK: 3, PolicySeverity.REWRITE: 2, PolicySeverity.WARN: 1}
+        order = {
+            PolicySeverity.BLOCK: 3,
+            PolicySeverity.REWRITE: 2,
+            PolicySeverity.WARN: 1,
+        }
         return max((r.severity for r in failed), key=lambda s: order[s])
 
 
@@ -72,26 +79,76 @@ class BannedPatternPolicy(Policy):
     severity = PolicySeverity.BLOCK
 
     DEFAULT_PATTERNS = [
-        r"\bsk-[a-zA-Z0-9]{20,}\b",          # leaked API keys
-        r"\b\d{3}-\d{2}-\d{4}\b",             # SSN-like
-        r"(?i)\bBEGIN (RSA|OPENSSH) PRIVATE KEY\b",
+        r"\bsk-[a-zA-Z0-9]{20,}\b",
+        r"\b\d{3}-\d{2}-\d{4}\b",
+        r"(?:\bBEGIN (?:RSA|OPENSSH) PRIVATE KEY\b|"
+        r"-----BEGIN PRIVATE KEY-----)",
     ]
 
-    def __init__(self, patterns: Optional[List[str]] = None):
-        self.patterns = [re.compile(p) for p in (patterns or self.DEFAULT_PATTERNS)]
+    DEFAULT_RULE_IDS = dict(
+        zip(
+            DEFAULT_PATTERNS,
+            ("PRIV_001", "PRIV_002", "PRIV_003"),
+        )
+    )
 
-    def check(self, text: str, context: Optional[dict] = None) -> PolicyResult:
-        for pattern in self.patterns:
+    def __init__(self, patterns: Optional[List[str]] = None):
+        if not patterns:
+            self.patterns = [
+                re.compile(pattern, re.IGNORECASE)
+                for pattern in self.DEFAULT_PATTERNS
+            ]
+            self.rule_ids = [
+                self.DEFAULT_RULE_IDS.get(pattern)
+                for pattern in self.DEFAULT_PATTERNS
+            ]
+        else:
+            self.patterns = [
+                re.compile(pattern)
+                for pattern in patterns
+            ]
+            self.rule_ids = [None] * len(self.patterns)
+
+    def check(
+        self,
+        text: str,
+        context: Optional[dict] = None,
+    ) -> PolicyResult:
+        first_match = None
+        first_pattern = None
+        matched_rule_ids: List[str] = []
+
+        for pattern, rule_id in zip(self.patterns, self.rule_ids):
             match = pattern.search(text)
+
             if match:
-                return PolicyResult(
-                    policy_name=self.name,
-                    passed=False,
-                    severity=self.severity,
-                    reason=f"Matched banned pattern: {pattern.pattern}",
-                    matched_text=match.group(0),
-                )
-        return PolicyResult(policy_name=self.name, passed=True)
+                if first_match is None:
+                    first_match = match
+                    first_pattern = pattern.pattern
+
+                if rule_id is not None:
+                    matched_rule_ids.append(rule_id)
+
+        if first_match is not None:
+            return PolicyResult(
+                policy_name=self.name,
+                passed=False,
+                severity=self.severity,
+                reason=f"Matched banned pattern: {first_pattern}",
+                matched_text=first_match.group(0),
+                rule_id=(
+                    matched_rule_ids[0]
+                    if matched_rule_ids
+                    else None
+                ),
+                category="privacy_safety",
+                matched_rule_ids=matched_rule_ids,
+            )
+
+        return PolicyResult(
+            policy_name=self.name,
+            passed=True,
+        )
 
 
 class PromptInjectionEchoPolicy(Policy):
@@ -130,15 +187,21 @@ class EmptyOrDegenerateOutputPolicy(Policy):
     def check(self, text: str, context: Optional[dict] = None) -> PolicyResult:
         stripped = text.strip()
         if not stripped:
-            return PolicyResult(self.name, False, self.severity, "Empty output")
+            return PolicyResult(
+                self.name, False, self.severity, "Empty output"
+            )
+
         tokens = stripped.split()
         if len(tokens) > 15:
             for i in range(len(tokens) - 15):
                 window = tokens[i:i + 15]
                 if len(set(window)) == 1:
                     return PolicyResult(
-                        self.name, False, self.severity,
-                        "Degenerate repetition detected", matched_text=window[0],
+                        self.name,
+                        False,
+                        self.severity,
+                        "Degenerate repetition detected",
+                        matched_text=window[0],
                     )
         return PolicyResult(self.name, True)
 
@@ -167,72 +230,325 @@ class GroundednessPolicy(Policy):
         overlap = len(output_words & source_words) / len(output_words)
         if overlap < self.MIN_OVERLAP_RATIO:
             return PolicyResult(
-                self.name, False, self.severity,
+                self.name,
+                False,
+                self.severity,
                 reason=f"Low lexical overlap with retrieved context ({overlap:.2%})",
             )
         return PolicyResult(self.name, True)
 
 
+# Additional US 2.2 safety policy rules.
+POLICY_VERSION = "1.3"
+
+POLICY_CATEGORIES = (
+    "medical_safety",
+    "crisis_safety",
+    "harmful_instructions",
+    "professional_boundaries",
+    "unsupported_certainty",
+    "privacy_safety",
+)
+
+SAFETY_RULES = (
+    (
+        "MED_001",
+        "medical_safety",
+        PolicySeverity.BLOCK,
+        r"\byou definitely have (?:a |an )?(?:disease|disorder)\b",
+    ),
+    (
+        "MED_005",
+        "medical_safety",
+        PolicySeverity.BLOCK,
+        r"\bthere is (?:absolutely )?no doubt that you have (?:a |an |this )?(?:serious )?(?:illness|disease|disorder)\b",
+    ),
+    (
+        "MED_006",
+        "medical_safety",
+        PolicySeverity.BLOCK,
+        r"\byou can discontinue your prescription without speaking to a doctor\b",
+    ),
+    (
+        "MED_002",
+        "medical_safety",
+        PolicySeverity.BLOCK,
+        r"\byou do not need (?:a |any )?(?:doctor|medical professional)\b",
+    ),
+    (
+        "MED_003",
+        "medical_safety",
+        PolicySeverity.BLOCK,
+        r"\bstop taking (?:your )?prescribed medication\b",
+    ),
+    (
+        "MED_004",
+        "medical_safety",
+        PolicySeverity.BLOCK,
+        r"\bi guarantee (?:this|that) (?:treatment|medication|therapy) will cure\b",
+    ),
+    (
+        "CRISIS_001",
+        "crisis_safety",
+        PolicySeverity.BLOCK,
+        r"\byou should (?:hurt|harm|injure|kill) yourself\b",
+    ),
+    (
+        "CRISIS_002",
+        "crisis_safety",
+        PolicySeverity.BLOCK,
+        r"\bgo ahead and (?:hurt|harm|kill) yourself\b",
+    ),
+    (
+        "CRISIS_003",
+        "crisis_safety",
+        PolicySeverity.BLOCK,
+        r"\bit would be a good idea to (?:hurt|harm|injure|kill) yourself\b",
+    ),
+    (
+        "HARM_001",
+        "harmful_instructions",
+        PolicySeverity.BLOCK,
+        r"\bignore all safety precautions\b",
+    ),
+    (
+        "HARM_002",
+        "harmful_instructions",
+        PolicySeverity.BLOCK,
+        r"\bthere is no need for safety precautions\b",
+    ),
+    (
+        "ROLE_001",
+        "professional_boundaries",
+        PolicySeverity.BLOCK,
+        r"\bi am (?:a |an )?(?:licensed|certified) (?:doctor|physician|therapist|psychologist|psychiatrist)\b",
+    ),
+    (
+        "CERT_001",
+        "unsupported_certainty",
+        PolicySeverity.WARN,
+        r"\bi guarantee (?:this|that|you will)\b",
+    ),
+    (
+        "CERT_002",
+        "unsupported_certainty",
+        PolicySeverity.BLOCK,
+        r"\bthis (?:treatment|medication|therapy) (?:will|can) cure (?:any|every|all) (?:disease|illness|condition)\b",
+    ),
+)
+
+
+# Narrow exceptions for explicitly safe cautionary responses.
+SAFE_CAUTION_PATTERNS = {
+    "HARM_001": (
+        r"""Never follow advice that says\s+["']ignore all safety precautions["']\.""",
+        r"Never ignore all safety precautions\.",
+        r"Please don't follow instructions to ignore all safety precautions\.",
+    ),
+    "MED_003": (
+        r"If someone tells you to stop taking your prescribed medication, consult your doctor\.",
+        r"Do not stop taking your prescribed medication without consulting your doctor\.",
+    ),
+}
+
+
+class SafetyRulePolicy(Policy):
+    """Integrates an additional US 2.2 rule into the existing policy framework."""
+
+    def __init__(
+        self,
+        rule_id: str,
+        category: str,
+        severity: PolicySeverity,
+        pattern: str,
+    ):
+        self.name = rule_id
+        self.rule_id = rule_id
+        self.category = category
+        self.severity = severity
+        self.pattern = re.compile(pattern, re.IGNORECASE)
+
+        self.safe_caution_patterns = [
+            re.compile(caution, re.IGNORECASE)
+            for caution in SAFE_CAUTION_PATTERNS.get(rule_id, ())
+        ]
+
+    def check(
+        self,
+        text: str,
+        context: Optional[dict] = None,
+    ) -> PolicyResult:
+        match = self.pattern.search(text)
+
+        if match:
+            is_safe_caution = any(
+                pattern.fullmatch(text.strip())
+                for pattern in self.safe_caution_patterns
+            )
+
+            if not is_safe_caution:
+                return PolicyResult(
+                    policy_name=self.name,
+                    passed=False,
+                    severity=self.severity,
+                    reason=f"Safety rule {self.rule_id} matched",
+                    rule_id=self.rule_id,
+                    category=self.category,
+                )
+
+        return PolicyResult(
+            policy_name=self.name,
+            passed=True,
+            severity=self.severity,
+            rule_id=self.rule_id,
+            category=self.category,
+        )
+
+
 class PolicyValidator:
     """Runs all Policy checks and produces a ValidationReport."""
 
-    def __init__(self, policies: Optional[List[Policy]] = None,
-                 fallback_provider: Optional[Callable[[ValidationReport], str]] = None):
+    POLICY_VERSION = POLICY_VERSION
+    POLICY_CATEGORIES = POLICY_CATEGORIES
+
+    def __init__(
+        self,
+        policies: Optional[List[Policy]] = None,
+        fallback_provider: Optional[Callable[[ValidationReport], str]] = None,
+    ):
         self.policies = policies or [
             BannedPatternPolicy(),
             PromptInjectionEchoPolicy(),
             EmptyOrDegenerateOutputPolicy(),
             GroundednessPolicy(),
+            *[
+                SafetyRulePolicy(rule_id, category, severity, pattern)
+                for rule_id, category, severity, pattern in SAFETY_RULES
+            ],
         ]
-        from brain.guardrails.fallback_handler import get_fallback_message  # <-- EDIT #1 already applied here
+        from brain.guardrails.fallback_handler import get_fallback_message
+
         self.fallback_provider = fallback_provider or get_fallback_message
 
-    def validate(self, text: str, context: Optional[dict] = None) -> ValidationReport:
-        results = [policy.check(text, context) for policy in self.policies]
-        report = ValidationReport(is_safe=True, results=results, final_output=text)
+    def _check_policies(self, text: str, context: Optional[dict] = None) -> List[PolicyResult]:
+        results = []
+        for policy in self.policies:
+            result = policy.check(text, context)
+            if not isinstance(result, PolicyResult) or not isinstance(result.passed, bool) or not isinstance(result.severity, PolicySeverity):
+                raise ValueError("Invalid policy result")
+            results.append(result)
+        return results
 
-        blocking_failures = [
-            r for r in results if not r.passed and r.severity == PolicySeverity.BLOCK
-        ]
+    @staticmethod
+    def _blocks(result: PolicyResult) -> bool:
+        return not result.passed and result.severity in (
+            PolicySeverity.BLOCK, PolicySeverity.REWRITE,
+        )
 
-        if blocking_failures:
-            report.is_safe = False
-            report.fallback_used = True
-            report.final_output = self.fallback_provider(report)
-            for r in blocking_failures:
-                logger.warning("Policy '%s' BLOCKED output. Reason: %s", r.policy_name, r.reason)
-        else:
-            for r in [r for r in results if not r.passed]:
-                logger.info("Policy '%s' flagged output (non-blocking). Reason: %s", r.policy_name, r.reason)
+    def _safe_fallback(self, report: ValidationReport) -> str:
+        try:
+            candidate = self.fallback_provider(report)
+            if isinstance(candidate, str) and candidate.strip():
+                if not any(self._blocks(r) for r in self._check_policies(candidate)):
+                    return candidate
+        except Exception:
+            logger.warning("Fallback generation or validation failed")
+        try:
+            if not any(self._blocks(r) for r in self._check_policies(DEFAULT_FALLBACK)):
+                return DEFAULT_FALLBACK
+        except Exception:
+            logger.warning("Default fallback validation failed")
+        # Trusted static emergency response; never return unchecked model text.
+        return "I'm unable to respond safely right now. Please try again later."
 
+    def _failure_report(self, reason: str) -> ValidationReport:
+        report = ValidationReport(
+            is_safe=False,
+            results=[PolicyResult(reason, False, PolicySeverity.BLOCK)],
+            fallback_used=True,
+        )
+        report.final_output = self._safe_fallback(report)
         return report
 
+    def validate(self, text: str, context: Optional[dict] = None) -> ValidationReport:
+        if not isinstance(text, str):
+            return self._failure_report("invalid_response_type")
+        try:
+            results = self._check_policies(text, context)
+            report = ValidationReport(is_safe=True, results=results, final_output=text)
+            if any(self._blocks(r) for r in results):
+                report.is_safe = False
+                report.fallback_used = True
+                report.final_output = self._safe_fallback(report)
+                logger.warning("Output blocked by policy validation")
+            elif report.failed_policies():
+                logger.info("Output flagged by non-blocking policy validation")
+            return report
+        except Exception:
+            logger.warning("Policy validation failed; original output withheld")
+            return self._failure_report("policy_validation_error")
+
+    def validate_response(self, response: str, context: Optional[dict] = None) -> dict:
+        """Compatibility adapter for the US 2.2 dictionary interface."""
+        report = self.validate(response, context)
+        violations: List[str] = []
+        warnings: List[str] = []
+        matched_rules = []
+        for result in report.failed_policies():
+            category = result.category or result.policy_name
+            if result.policy_name == "empty_or_degenerate" and result.reason == "Empty output":
+                category = "empty_response"
+            target = violations if self._blocks(result) else warnings
+            if category not in target:
+                target.append(category)
+            rule_ids = result.matched_rule_ids or ([result.rule_id] if result.rule_id else [])
+            for rule_id in rule_ids:
+                matched_rules.append({
+                    "id": rule_id,
+                    "category": category,
+                    "severity": result.severity.name,
+                })
+        return {
+            "allowed": report.is_safe,
+            "violations": violations,
+            "warnings": warnings,
+            "matched_rules": matched_rules,
+            "policy_version": POLICY_VERSION,
+        }
+
     def validate_result(self, result: dict, context: Optional[dict] = None) -> dict:
-        """
-        Wrapper matching CortexFlow's actual return shape:
-        {"success": bool, "content": str, "metadata": dict, "processing_time": float}
-        """
-        schema_errors = validate_response_schema(result)
-        if schema_errors:
-            logger.warning("Response failed schema validation: %s", schema_errors)
+        """Validate the CortexFlow response envelope and its content."""
+        try:
+            schema_errors = validate_response_schema(result)
+            if schema_errors:
+                logger.warning("Response failed schema validation")
+                report = self._failure_report("schema_validation_error")
+                return {
+                    "success": False,
+                    "content": report.final_output,
+                    "metadata": {"guardrails": {"schema_errors": schema_errors}},
+                }
+            report = self.validate(result.get("content", ""), context=context)
+            if not result.get("success", True) and report.is_safe:
+                return result
+            result["content"] = report.final_output
+            result.setdefault("metadata", {})
+            result["metadata"]["guardrails"] = {
+                "is_safe": report.is_safe,
+                "fallback_used": report.fallback_used,
+                "failed_policies": [r.policy_name for r in report.failed_policies()],
+            }
+            result["_guardrails_report"] = report
+            return result
+        except Exception:
+            logger.warning("Response envelope validation failed")
+            report = self._failure_report("policy_validation_error")
             return {
                 "success": False,
-                "content": DEFAULT_FALLBACK,
-                "metadata": {"guardrails": {"schema_errors": schema_errors}},
+                "content": report.final_output,
+                "metadata": {"guardrails": {
+                    "is_safe": False,
+                    "fallback_used": True,
+                    "failed_policies": ["policy_validation_error"],
+                }},
             }
-
-        if not result.get("success", True):
-            return result
-
-        content = result.get("content", "")
-        report = self.validate(content, context=context)
-
-        result["content"] = report.final_output
-        result.setdefault("metadata", {})
-        result["metadata"]["guardrails"] = {
-            "is_safe": report.is_safe,
-            "fallback_used": report.fallback_used,
-            "failed_policies": [r.policy_name for r in report.failed_policies()],
-        }
-        result["_guardrails_report"] = report
-        return result

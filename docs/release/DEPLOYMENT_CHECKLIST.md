@@ -18,6 +18,20 @@ required item prevents release approval.
 - [ ] Install/test dependencies in isolated build environments; `npm ci`, then
       `npm run build`. Archive Python installed versions, tested artifacts,
       lockfile, OS/runtime versions and container image digests.
+- [ ] Install the required spaCy English model in the backend runtime
+      environment after installing Python dependencies:
+      `python -m spacy download en_core_web_lg`.
+      Include the installed model in the deployed backend artifact.
+- [ ] Verify the model loads in the backend runtime environment using
+      `python -c "import spacy; spacy.load('en_core_web_lg')"`.
+      Verify Presidio analyzer initialization before release approval using
+      `python -c "from presidio_analyzer import AnalyzerEngine; AnalyzerEngine()"`.
+      Missing model or analyzer failures must fail closed; do not bypass
+      PII protection to complete deployment.
+- [ ] Review backend memory capacity using the actual worker count.
+      The PII analyzer is initialized lazily and shared within each process,
+      not across worker processes. Measure memory and latency under
+      representative workloads before production promotion.
 - [ ] Resolve application blockers separately: baseline Brain health defect,
       production auth/config choices and any build/dependency errors. Governance
       tests do not certify the whole application's build or production readiness.
