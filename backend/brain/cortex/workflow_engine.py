@@ -198,7 +198,7 @@ class WorkflowEngine:
             return safe_content
 
         except Exception:
-            logger.error("Output PII protection failed")
+            self._log_safe_exception("Output PII protection failed")
             raise RuntimeError("Output PII protection failed") from None
 
     def _authorize_tool(self, tool_name, request):
@@ -251,7 +251,7 @@ class WorkflowEngine:
             return allowed
 
         except Exception:
-            logger.error("Tool authorization failed; access denied")
+            self._log_safe_exception("Tool authorization failed; access denied")
             return False
 
     @observe(name="workflow_execute_plan")
@@ -261,10 +261,10 @@ class WorkflowEngine:
         request: Any
     ) -> Dict[str, Any]:
         execution_id = str(uuid.uuid4())
-        specs = plan.optimized_specs
         start_time = time.time()
-        
+
         try:
+            specs = plan.optimized_specs
             initial_state: WorkflowState = {
                 "execution_id": execution_id,
                 "request": request,
@@ -375,14 +375,67 @@ class WorkflowEngine:
             return result
             
         except Exception:
-            logger.error("Workflow execution failed for %s", execution_id)
+            self._log_safe_exception("Workflow execution failed for %s", execution_id)
+            safe_content = self._validated_exception_fallback()
+
+            failed_state: WorkflowState = {
+                "execution_id": execution_id,
+                "request": None,
+                "specs": None,
+                "data_source_results": [],
+                "tool_results": [],
+                "messages": [],
+                "context": {},
+                "llm_response": None,
+                "final_content": safe_content,
+                "errors": ["Workflow execution failed"],
+                "execution_steps": [],
+                "status": "failed",
+                "start_time": start_time,
+                "end_time": time.time(),
+                "validation_attempts": 0,
+                "max_validation_runs": settings.max_validation_attempts,
+                "validation_feedback": None,
+                "is_validated": False,
+                "confidence_score": 0.0,
+                "stage_durations": {},
+                "latency_ms": {},
+                "total_cost_usd": 0.0,
+            }
+
+            try:
+                await self._record_execution(execution_id, failed_state)
+            except Exception:
+                self._log_safe_exception(
+                    "Failed to record workflow execution %s",
+                    execution_id,
+                )
+
             return {
                 "success": False,
-                "content": self._validated_exception_fallback(),
+                "content": safe_content,
                 "execution_id": execution_id,
                 "status": "failed",
                 "metadata": {"error": "Workflow execution failed"}
             }
+
+    @staticmethod
+    def _log_safe_exception(message: str, *args: Any) -> None:
+        """Log traceback frames without the original exception message."""
+        import sys
+
+        exc_type, _, traceback_obj = sys.exc_info()
+
+        if exc_type is None:
+            logger.error(message, *args)
+            return
+
+        safe_exception = RuntimeError(exc_type.__name__)
+        logger.error(
+            message,
+            *args,
+            exc_info=(RuntimeError, safe_exception, traceback_obj),
+        )
 
     def _validated_exception_fallback(self) -> str:
         """Validate the fixed workflow exception response."""
@@ -392,7 +445,11 @@ class WorkflowEngine:
             report = PolicyValidator().validate(message)
             safe_message = report.final_output
 
-            if not isinstance(safe_message, str) or not safe_message.strip():
+            if (
+                report.is_safe is not True
+                or not isinstance(safe_message, str)
+                or safe_message != message
+            ):
                 raise ValueError("Invalid exception fallback content")
 
             return safe_message
@@ -503,13 +560,10 @@ class WorkflowEngine:
             state["status"] = "completed"
 
         except Exception:
-            logger.error("Streaming execution failed for %s", execution_id)
+            self._log_safe_exception("Streaming execution failed for %s", execution_id)
             state["status"] = "failed"
             state["errors"].append("Streaming execution failed")
-            if not delivered:
-                fallback = self._validated_exception_fallback()
-                delivered.append(fallback)
-                yield fallback
+            raise RuntimeError("Streaming execution failed") from None
 
         finally:
             state["final_content"] = "".join(delivered)
@@ -524,7 +578,7 @@ class WorkflowEngine:
         try:
             return await self.graph.ainvoke(initial_state)
         except Exception:
-            logger.error("Graph execution failed")
+            self._log_safe_exception("Graph execution failed")
             initial_state["status"] = "failed"
             initial_state["errors"].append("Graph execution failed")
             initial_state["messages"] = []
@@ -560,7 +614,7 @@ class WorkflowEngine:
             state = await self._finalize_node(state)
             
         except Exception:
-            logger.error("Sequential execution failed")
+            self._log_safe_exception("Sequential execution failed")
             state["status"] = "failed"
             state["errors"].append("Sequential execution failed")
             state["messages"] = []
@@ -841,7 +895,7 @@ Please generate a better, more helpful, and complete response that addresses the
             state["messages"] = messages
             
         except Exception:
-            logger.error("Secure message building failed")
+            self._log_safe_exception("Secure message building failed")
             state["errors"].append("Secure message building failed")
             state["messages"] = []
             raise RuntimeError("Secure message building failed") from None

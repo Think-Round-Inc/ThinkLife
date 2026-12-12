@@ -71,10 +71,19 @@ def test_execute_tools_node_runs_independent_tools_concurrently(monkeypatch):
         monkeypatch.setattr(get_tool_registry(), "check_tool_available", lambda name: True)
 
         engine = WorkflowEngine()
+        monkeypatch.setitem(
+            engine.rbac_manager.role_tool_permissions,
+            "thinklife_user",
+            [f"tool_{i}" for i in range(num_tools)],
+        )
         state = {
             "request": BrainRequest(
                 id="t-concurrency", application="general", message="hi",
-                user_context=UserContext(user_id="u", session_id="s", is_authenticated=False),
+                user_context=UserContext(
+                    user_id="u", session_id="s",
+                    is_authenticated=True,
+                    roles=["thinklife_user"],
+                ),
             ),
             "specs": type("Specs", (), {
                 "tools": [ToolSpec(name=f"tool_{i}", enabled=True) for i in range(num_tools)]

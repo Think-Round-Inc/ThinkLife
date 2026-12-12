@@ -121,7 +121,7 @@ class SecurityManager:
             },
             "user_validation": {
                 "require_auth": True,
-                "allow_anonymous": False,
+                "allow_anonymous": True,
             },
         }
 

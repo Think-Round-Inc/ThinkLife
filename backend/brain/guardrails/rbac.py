@@ -75,7 +75,6 @@ class RBACManager:
             "reason": "Role is not authorized for this tool",
             "matched_role": None,
         }
-    #STEP 7: RBAC Audit logging
     def log_authorization_event(
             self,
             user_id: str,

@@ -246,7 +246,8 @@ class CortexFlow:
 
             from dataclasses import asdict
             ctx_dict = asdict(request.user_context) if hasattr(request.user_context, '__dataclass_fields__') else dict(request.user_context)
-            token = ctx_dict.get("token")
+            from brain.guardrails.auth_context import request_auth_token
+            token = request_auth_token.get()
 
             auth_result = await self.security_manager.validate_user(ctx_dict, token=token)
             if not auth_result["valid"]:
@@ -354,7 +355,8 @@ class CortexFlow:
             # Convert context safely
             from dataclasses import asdict
             ctx_dict = asdict(request.user_context) if hasattr(request.user_context, '__dataclass_fields__') else dict(request.user_context)
-            token = ctx_dict.get("token")
+            from brain.guardrails.auth_context import request_auth_token
+            token = request_auth_token.get()
             
             auth_result = await self.security_manager.validate_user(ctx_dict, token=token)
             if not auth_result["valid"]:
@@ -858,7 +860,6 @@ class CortexFlow:
                     )
                     else []
                 ),
-                token=user_context_data.get("token"),
             ),
         )
 

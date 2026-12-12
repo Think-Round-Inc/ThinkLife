@@ -278,11 +278,13 @@ def _build_trusted_user_context(
         )
 
         context["user_id"] = trusted_user_id
-        context["token"] = token
     else:
         context["user_id"] = "anonymous"
         context["roles"] = []
         context["permissions"] = []
+
+    for field in ("token", "access_token", "keycloak_token"):
+        context.pop(field, None)
 
     context["authenticated"] = authenticated
     context["is_authenticated"] = authenticated
@@ -312,10 +314,6 @@ async def process_brain_request(
         for field in ("token", "access_token", "keycloak_token"):
             metadata.pop(field, None)
 
-        if merged_context.get("authenticated") is True:
-            token = merged_context.get("token")
-            if token:
-                metadata["token"] = token
         
         data = {
             "id": request.session_id,
@@ -527,7 +525,27 @@ async def zoe_chat_stream_endpoint(
             # WorkflowEngine.stream_execution / brain/lifecycle.py before
             # this exception reached here.
             logger.exception(f"SSE stream failed for session={sid} after {chunk_count} chunk(s)")
-            yield f"data: {json.dumps({'type': 'error', 'error': 'Unable to complete the response safely. Please try again later.'})}\n\n"
+            safe_error = "Unable to complete the response safely. Please try again later."
+
+            try:
+                from brain.guardrails.policy_validator import PolicyValidator
+
+                report = PolicyValidator().validate(safe_error)
+
+                if (
+                    report.is_safe is True
+                    and isinstance(report.final_output, str)
+                    and report.final_output == safe_error
+                ):
+                    safe_error = report.final_output
+                else:
+                    logger.warning("SSE error message did not pass policy validation")
+                    safe_error = "I'm unable to respond safely right now. Please try again later."
+            except Exception:
+                logger.warning("SSE error message validation failed")
+                safe_error = "I'm unable to respond safely right now. Please try again later."
+
+            yield f"data: {json.dumps({'type': 'error', 'error': safe_error})}\n\n"
 
     return StreamingResponse(
         event_stream(),
