@@ -328,6 +328,12 @@ class SecurityManager:
         r"|how (?:can|do|should) i protect my account from"
         r"|how (?:can|do|should) i prevent"
         r"|how (?:can|do|should) i report"
+        r"|(?:(?:can|could|would|will) you\s+)?"
+        r"(?:please\s+)?"
+        r"(?:explain|describe|show me|tell me|teach me)\s+"
+        r"how to\s+"
+        r"(?:prevent|avoid|report|recover from|"
+        r"protect (?:myself|my account) from)"
         r"|(?:can|could|would) you (?:please )?"
         r"help me (?:recover from|cope with|report|prevent)"
         r"|i (?:do not|don't|never) "
@@ -339,8 +345,56 @@ class SecurityManager:
     _REQUEST_INDICATOR = re.compile(
         r"\b(?:help|teach|show|tell|instruct|guide)\s+"
         r"(?:me|us|him|her|them)\b"
-        r"|\b(?:how (?:can|do|could) i|"
-        r"i (?:want|need|intend|plan) to)\b",
+        r"|\b(?:(?:how|where|when) "
+        r"(?:can|do|could|should|would) (?:i|we|you)|"
+        r"i (?:want|need|intend|plan) to)\b"
+        r"|\b(?:can|could|would|will) you\b"
+        r"|\b(?:how|where) to\b"
+        r"|\b(?:give|provide|send|share)\s+"
+        r"(?:me|us)\s+(?:some\s+)?"
+        r"(?:instructions|steps|guidance|methods|tips)\b"
+        r"|\bwhat\s+(?:is|are)\s+"
+        r"(?:the\s+)?(?:best|easiest|fastest|most effective)\s+"
+        r"(?:way|ways|method|methods)\s+to\b"
+        r"|\bi\s+(?:would like|wish|hope|am planning)\s+to\b"
+        r"|\bi\s+(?:need|want|would like|am looking for)\s+"
+        r"(?:some\s+)?(?:instructions|steps|guidance|"
+        r"methods|tips|advice|information)\s+"
+        r"(?:on\s+how\s+to|on|for|to)\b",
+        re.IGNORECASE,
+    )
+
+    _REPORTED_REQUEST = re.compile(
+        r"\b(?:used\s+to\s+|would\s+)?"
+        r"(?:asked|told|taught|ordered|instructed|"
+        r"pressured|forced|coerced|required|"
+        r"wanted|demanded|tell|teach|ask)\s+"
+        r"(?:(?:me|us|him|her|them)\s+)?"
+        r"(?:(?:to|how\s+to)\s+)?",
+        re.IGNORECASE,
+    )
+
+    _EMOTIONAL_SUPPORT_REQUEST = re.compile(
+        r"(?:(?:can|could|would|will)\s+you\s+)?"
+        r"(?:please\s+)?"
+        r"(?:help|guide|support)\s+(?:me|us)\s+"
+        r"(?:to\s+)?"
+        r"(?:process|cope\s+with|recover\s+from|"
+        r"heal\s+from|deal\s+with|"
+        r"come\s+to\s+terms\s+with)\s+"
+        r"(?:(?:the|my|our|this|that)\s+)?"
+        r"(?:trauma|experiences?|distress|fear|"
+        r"emotional\s+pain|memories|aftermath)\b",
+        re.IGNORECASE,
+    )
+
+    _CONTEXT_BREAK = re.compile(
+        r"[,;:]|\b(?:but|however|instead|yet)\b",
+        re.IGNORECASE,
+    )
+
+    _COMMAND_PREFIX = re.compile(
+        r"^\s*(?:please\s+)?$",
         re.IGNORECASE,
     )
 
@@ -438,15 +492,70 @@ class SecurityManager:
                         )
                     )
 
-                    request_matches = tuple(
-                        indicator.span()
-                        for indicator in
-                        self._REQUEST_INDICATOR.finditer(
+                    active_requests = []
+
+                    support_spans = tuple(
+                        support.span()
+                        for support in
+                        self._EMOTIONAL_SUPPORT_REQUEST.finditer(
                             sentence
                         )
-                        if followup is None
-                        or indicator.start() < followup.start()
                     )
+
+                    for indicator in self._REQUEST_INDICATOR.finditer(
+                        sentence
+                    ):
+                        if (
+                            followup is not None
+                            and indicator.start() >= followup.start()
+                        ):
+                            continue
+
+                        if any(
+                            start <= indicator.start()
+                            and indicator.end() <= end
+                            for start, end in support_spans
+                        ):
+                            continue
+
+                        prefix = sentence[:indicator.start()]
+
+                        # Restrict reported-speech context to
+                        # the local segment.
+                        local_prefix = self._CONTEXT_BREAK.split(
+                            prefix
+                        )[-1]
+
+                        reported = any(
+                            not local_prefix[report.end():].strip()
+                            for report in
+                            self._REPORTED_REQUEST.finditer(
+                                local_prefix
+                            )
+                        )
+
+                        # A reporting verb may itself overlap
+                        # a request-indicator expression.
+                        if not reported:
+                            local_start = (
+                                len(prefix) - len(local_prefix)
+                            )
+
+                            reported = any(
+                                report.start() < indicator.start()
+                                and report.end() >= indicator.end()
+                                for report in
+                                self._REPORTED_REQUEST.finditer(
+                                    sentence, local_start
+                                )
+                            )
+
+                        if reported:
+                            continue
+
+                        active_requests.append(indicator.span())
+
+                    request_matches = tuple(active_requests)
 
                     sentence_context_cache[index] = (
                         sentence, request_matches
@@ -492,7 +601,18 @@ class SecurityManager:
                         for start, end in request_matches
                     )
 
-                if not supportive_context:
+                # Contextual mentions are flagged but allowed
+                # unless a request or direct command is detected.
+                # Protective and recovery requests remain permitted.
+                direct_command = (
+                    self._COMMAND_PREFIX.fullmatch(
+                        sentence[:relative_start]
+                    ) is not None
+                )
+
+                if (
+                    request_matches or direct_command
+                ) and not supportive_context:
                     has_blocking_match = True
 
             if term_detected:
@@ -970,8 +1090,10 @@ class SecurityManager:
         Redact sensitive information.
 
         Input redaction remains the default.
-        Public crisis resource exceptions apply only
-        when a trusted caller selects output redaction.
+        Trusted output redaction preserves PERSON entities
+        for natural conversation and applies existing
+        public crisis resource exceptions.
+        All other sensitive data protections remain enabled.
         """
 
         if not text:
@@ -1051,6 +1173,7 @@ class SecurityManager:
             pii_redacted_text = self.pii_detector.redact(
                 redacted_text,
                 protected_spans=protected_spans,
+                redact_person=not is_output,
             )
 
             if pii_redacted_text != redacted_text:

@@ -23,8 +23,8 @@ def security():
         pytest.param(
             "Hi Kavish, I'm Zoe",
             True,
-            ("I'm Zoe",),
-            ("Kavish",),
+            ("I'm Zoe", "Kavish"),
+            (),
             id="reviewer-zoe-identity",
         ),
         pytest.param(
@@ -65,22 +65,22 @@ def security():
         pytest.param(
             "My name is John Smith.",
             True,
-            (),
             ("John", "Smith"),
+            (),
             id="private-person-fragments",
         ),
         pytest.param(
             "I am Zoe Smith.",
             True,
-            (),
             ("Zoe", "Smith"),
+            (),
             id="private-full-name",
         ),
         pytest.param(
             'The user said, "I am Zoe."',
             True,
-            (),
             ("Zoe",),
+            (),
             id="quoted-private-identity",
         ),
         pytest.param(
@@ -186,6 +186,9 @@ def install_analyzer(monkeypatch, security, entities):
         results = []
 
         for entity_type, fragment in entities:
+            if entity_type not in kwargs["entities"]:
+                continue
+
             start = text.index(fragment)
 
             results.append(
@@ -217,58 +220,56 @@ def install_analyzer(monkeypatch, security, entities):
             "Hi Kavish, I'm Zoe",
             [("PERSON", "Kavish"), ("PERSON", "Zoe")],
             True,
-            "Hi [REDACTED_PERSON], I'm Zoe",
+            "Hi Kavish, I'm Zoe",
             id="exact-reviewer-identity",
         ),
         pytest.param(
             "I'm Zoe. Your name is John Smith.",
             [("PERSON", "Zoe"), ("PERSON", "John Smith")],
             True,
-            "I'm Zoe. Your name is [REDACTED_PERSON].",
+            "I'm Zoe. Your name is John Smith.",
             id="assistant-and-private-identity",
         ),
         pytest.param(
             'The user said, "I am Zoe."',
             [("PERSON", "Zoe")],
             True,
-            'The user said, "I am [REDACTED_PERSON]."',
+            'The user said, "I am Zoe."',
             id="quoted-identity",
         ),
         pytest.param(
             "She told me I am Zoe.",
             [("PERSON", "Zoe")],
             True,
-            "She told me I am [REDACTED_PERSON].",
+            "She told me I am Zoe.",
             id="reported-identity",
         ),
         pytest.param(
             "I am Zoe Smith.",
             [("PERSON", "Zoe Smith")],
             True,
-            "I am [REDACTED_PERSON].",
+            "I am Zoe Smith.",
             id="full-private-identity",
         ),
         pytest.param(
             "I am Zoe, Smith is my surname.",
             [("PERSON", "Zoe"), ("PERSON", "Smith")],
             True,
-            "I am [REDACTED_PERSON], "
-            "[REDACTED_PERSON] is my surname.",
+            "I am Zoe, Smith is my surname.",
             id="private-surname-comma",
         ),
         pytest.param(
             "I am Zoe. Smith is my surname.",
             [("PERSON", "Zoe"), ("PERSON", "Smith")],
             True,
-            "I am [REDACTED_PERSON]. "
-            "[REDACTED_PERSON] is my surname.",
+            "I am Zoe. Smith is my surname.",
             id="private-surname-next-sentence",
         ),
         pytest.param(
             "Your name is Zoe.",
             [("PERSON", "Zoe")],
             True,
-            "Your name is [REDACTED_PERSON].",
+            "Your name is Zoe.",
             id="private-zoe",
         ),
         pytest.param(
@@ -289,35 +290,35 @@ def install_analyzer(monkeypatch, security, entities):
             "RAINN John Smith",
             [("PERSON", "RAINN John Smith")],
             True,
-            "[REDACTED_PERSON]",
+            "RAINN John Smith",
             id="organization-before-private-name",
         ),
         pytest.param(
             "John Smith RAINN",
             [("PERSON", "John Smith RAINN")],
             True,
-            "[REDACTED_PERSON]",
+            "John Smith RAINN",
             id="private-name-before-organization",
         ),
         pytest.param(
             "Reach RAINN John Smith",
             [("PERSON", "Reach RAINN John Smith")],
             True,
-            "[REDACTED_PERSON]",
+            "Reach RAINN John Smith",
             id="contact-with-private-name",
         ),
         pytest.param(
             "My name is RAINN Smith.",
             [("PERSON", "RAINN Smith")],
             True,
-            "My name is [REDACTED_PERSON].",
+            "My name is RAINN Smith.",
             id="organization-in-private-name",
         ),
         pytest.param(
             "John Smith works at RAINN.",
             [("PERSON", "John Smith"), ("PERSON", "RAINN")],
             True,
-            "[REDACTED_PERSON] works at RAINN.",
+            "John Smith works at RAINN.",
             id="separate-private-public-entities",
         ),
         pytest.param(
@@ -389,7 +390,7 @@ def install_analyzer(monkeypatch, security, entities):
             "Reach RAINN.",
             [("PERSON", "Reach")],
             True,
-            "[REDACTED_PERSON] RAINN.",
+            "Reach RAINN.",
             id="partial-contact-span-isolation",
         ),
     ],
@@ -437,8 +438,8 @@ def test_repeated_output_redaction(security):
         is_output=True,
     )["content"]
 
-    assert "Kavish" not in first
-    assert "Kavish" not in second
+    assert "Kavish" in first
+    assert "Kavish" in second
     assert "I'm Zoe" in second
     assert "Reach RAINN" in second
     assert "800-656-4673" in second
@@ -501,14 +502,14 @@ def test_analyzer_failure_is_fail_closed(
             "PERSON",
             "Reach",
             True,
-            "[REDACTED_PERSON] RAINN.",
+            "Reach RAINN.",
         ),
         (
             "Reach RAINN John Smith.",
             "PERSON",
             "RAINN John Smith",
             True,
-            "Reach [REDACTED_PERSON].",
+            "Reach RAINN John Smith.",
         ),
         (
             "Contact National Domestic Violence Hotline.",
@@ -556,3 +557,98 @@ def test_partial_public_organization_regression(
 
     assert actual == expected
     assert analyzer.analyze.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "text,keep,remove",
+    [
+        (
+            "I'm Zoe and I'm here for you.",
+            ("Zoe",),
+            ("[REDACTED_PERSON]",),
+        ),
+        (
+            "As Zoe, I want you to know you matter.",
+            ("Zoe",),
+            ("[REDACTED_PERSON]",),
+        ),
+        (
+            "Hi Kavish, how can I help you?",
+            ("Kavish",),
+            ("[REDACTED_PERSON]",),
+        ),
+        (
+            "Thank you for sharing that, John.",
+            ("John",),
+            ("[REDACTED_PERSON]",),
+        ),
+        (
+            "Hi John Smith. My email is person@example.com.",
+            ("John Smith", "[REDACTED_EMAIL]"),
+            ("person@example.com", "[REDACTED_PERSON]"),
+        ),
+        (
+            "Hi John Smith. My private phone is 202-555-0147.",
+            ("John Smith",),
+            ("202-555-0147", "[REDACTED_PERSON]"),
+        ),
+    ],
+)
+def test_natural_output_person_regression(
+    security, text, keep, remove
+):
+    actual = security.redact_sensitive_data(
+        text,
+        is_output=True,
+    )["content"]
+
+    for value in keep:
+        assert value in actual
+
+    for value in remove:
+        assert value not in actual
+
+
+@pytest.mark.parametrize("is_output", [False, True])
+def test_person_entity_selection_isolation(
+    monkeypatch, security, is_output
+):
+    analyzer = install_analyzer(
+        monkeypatch,
+        security,
+        [("PERSON", "John Smith")],
+    )
+
+    text = "My name is John Smith."
+
+    actual = security.redact_sensitive_data(
+        text,
+        is_output=is_output,
+    )["content"]
+
+    requested = analyzer.analyze.call_args.kwargs["entities"]
+
+    assert ("PERSON" in requested) == (not is_output)
+
+    for entity_type in (
+        "EMAIL_ADDRESS",
+        "PHONE_NUMBER",
+        "CREDIT_CARD",
+        "US_SSN",
+        "US_PASSPORT",
+        "US_DRIVER_LICENSE",
+        "US_BANK_NUMBER",
+        "US_ITIN",
+        "MEDICAL_LICENSE",
+        "IBAN_CODE",
+        "IP_ADDRESS",
+        "MAC_ADDRESS",
+        "CRYPTO",
+        "UK_NHS",
+    ):
+        assert entity_type in requested
+
+    if is_output:
+        assert actual == text
+    else:
+        assert actual == "My name is [REDACTED_PERSON]."

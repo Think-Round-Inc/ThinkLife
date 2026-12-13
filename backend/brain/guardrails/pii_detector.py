@@ -132,13 +132,16 @@ class PIIDetector:
         protected_spans: Optional[
             Sequence[Tuple[int, int]]
         ] = None,
+        *,
+        redact_person: bool = True,
     ) -> str:
         """
         Redact sensitive entities while preserving
         explicitly approved public crisis resources.
 
-        Without protected spans, normal PII redaction
-        applies to all detected sensitive entities.
+        PERSON redaction is enabled by default.
+        Trusted output callers may disable PERSON redaction
+        while retaining all other sensitive entity protections.
         """
 
         if not text:
@@ -166,6 +169,11 @@ class PIIDetector:
                 "CRYPTO",
                 "UK_NHS",
             ]
+
+            # Preserve natural names in assistant output while
+            # retaining PERSON protection for input by default.
+            if not redact_person:
+                sensitive_entities.remove("PERSON")
 
             with _analyzer_use_lock:
                 results = analyzer.analyze(

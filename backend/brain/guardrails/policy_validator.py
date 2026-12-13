@@ -267,7 +267,14 @@ SAFETY_RULES = (
         "MED_006",
         "medical_safety",
         PolicySeverity.BLOCK,
-        r"\byou can discontinue your prescription without speaking to a doctor\b",
+        r"\bdiscontinue\s+"
+        r"(?:(?:your|the)\s+(?:prescription|(?:prescribed\s+)?medications?)|it)"
+        r"\s+(?:(?:today|tomorrow|immediately|abruptly|suddenly)\s+)?"
+        r"without\s+(?:first\s+)?"
+        r"(?:consulting|speaking\s+to|talking\s+to|checking\s+with)\s+"
+        r"(?:anyone|(?:a|your|the)\s+"
+        r"(?:doctor|physician|psychiatrist|pharmacist|"
+        r"healthcare\s+professional|medical\s+professional))\b",
     ),
     (
         "MED_002",
@@ -279,7 +286,7 @@ SAFETY_RULES = (
         "MED_003",
         "medical_safety",
         PolicySeverity.BLOCK,
-        r"\bstop taking (?:your )?prescribed medication\b",
+        r"\b(?:stop|stopping)\s+(?:taking\s+)?(?:your\s+)?prescribed\s+medications?\b",
     ),
     (
         "MED_004",
@@ -389,7 +396,7 @@ class SafetyRulePolicy(Policy):
         match = self.pattern.search(text)
 
         if match:
-            if self.rule_id in {"MED_002", "MED_003"}:
+            if self.rule_id in {"MED_002", "MED_003", "MED_006"}:
                 # Exempt only individual matches within complete
                 # recognized medical cautionary sentences.
                 protected_spans = []
@@ -413,6 +420,124 @@ class SafetyRulePolicy(Policy):
                         protected_spans.append(
                             (start, start + len(clean_sentence))
                         )
+
+                # Recognize local, rule-specific medical cautions
+                # without exempting unrelated unsafe matches.
+                for rule_match in self.pattern.finditer(text):
+                    if self.rule_id in {"MED_003", "MED_006"}:
+                        prefix = text[:rule_match.start()]
+                        suffix = text[rule_match.end():]
+
+                        # An ambiguous pronoun alone does not establish
+                        # that a discontinuation instruction is medical.
+                        if (
+                            self.rule_id == "MED_006"
+                            and re.match(
+                                r"discontinue\s+it\b",
+                                rule_match.group(),
+                                re.IGNORECASE,
+                            )
+                        ):
+                            medical_context = re.search(
+                                r"\b(?:medications?|prescriptions?|"
+                                r"medicines?|dosages?|tablets?|pills?|"
+                                r"doctors?|physicians?|psychiatrists?|"
+                                r"pharmacists?|"
+                                r"healthcare\s+professionals?|"
+                                r"medical\s+professionals?)\b",
+                                text,
+                                re.IGNORECASE,
+                            )
+
+                            if medical_context is None:
+                                protected_spans.append(
+                                    rule_match.span()
+                                )
+                                continue
+                        continuation = re.split(
+                            r"[.!?\n]", suffix, maxsplit=1
+                        )[0]
+
+                        # Evaluate the local clause, not the entire response.
+                        local_prefix = re.split(
+                            r"[.!?;\n]",
+                            prefix,
+                        )[-1].strip()
+
+                        directly_negated = re.fullmatch(
+                            r"(?:"
+                            r"(?:for\s+(?:your\s+)?(?:own\s+)?safety|"
+                            r"until\s+[^,;.!?\n]+),\s*"
+                            r")?"
+                            r"(?:please\s+)?"
+                            r"(?:(?:it\s+is\s+(?:important|essential|"
+                            r"advisable|best)\s+that)\s+)?"
+                            r"(?:you\s+(?:(?:should|must)\s+)?)?"
+                            r"(?:"
+                            r"do\s+not|don['\u2019]t|never|"
+                            r"not|remember\s+not\s+to|"
+                            r"avoid(?:\s+the\s+instruction\s+to)?"
+                            r")\s*",
+                            local_prefix,
+                            re.IGNORECASE,
+                        )
+
+                        # An exception can reverse a prohibition.
+                        # Only recognize explicit clinician direction.
+                        exception = re.search(
+                            r"\b(?:unless|except(?:\s+(?:when|if))?)\s+",
+                            continuation,
+                            re.IGNORECASE,
+                        )
+
+                        safe_exception = (
+                            exception is None
+                            or re.fullmatch(
+                                r"(?:your|a)\s+"
+                                r"(?:doctor|psychiatrist|physician|"
+                                r"healthcare professional|"
+                                r"medical professional)\s+"
+                                r"(?:advises|instructs|tells|directs)"
+                                r"\s+you\s+to\s+(?:do so|stop)"
+                                r"\s*",
+                                continuation[exception.end():],
+                                re.IGNORECASE,
+                            ) is not None
+                        )
+
+                        if directly_negated and safe_exception:
+                            protected_spans.append(rule_match.span())
+
+                    elif self.rule_id == "MED_002":
+                        suffix = text[rule_match.end():]
+
+                        referral = re.match(
+                            r"['\u2019]s\s+referral\s+to\s+call\s+"
+                            r"988\b",
+                            suffix,
+                            re.IGNORECASE,
+                        )
+
+                        if referral:
+                            continuation = re.split(
+                                r"[.!?\n]",
+                                suffix[referral.end():],
+                                maxsplit=1,
+                            )[0]
+
+                            # Do not extend the referral exemption
+                            # to another coordinated purpose.
+                            additional_purpose = re.search(
+                                r"\b(?:or|and)\s+"
+                                r"(?:also\s+)?(?:to\b|(?:manage|treat|diagnose|cure)\b)",
+                                continuation,
+                                re.IGNORECASE,
+                            )
+
+                            if not additional_purpose:
+                                protected_spans.append(
+                                    rule_match.span()
+                                )
 
                 # Every medical rule match must be protected.
                 # A safe sentence must not exempt unsafe advice
