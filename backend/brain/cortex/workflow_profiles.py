@@ -7,10 +7,13 @@ agent. Resolution order, later wins:
     1. BUILTIN_PROFILES[agent_type]  (or "default")
     2. the agent's own ProcessingSpec (max_iterations, timeout_seconds,
        enable_safety_checks) - what the agent asked for
-    3. environment overrides, for local runs and the free OpenRouter tier:
+    3. settings (config/settings.py), for local runs and the free OpenRouter tier:
          WORKFLOW_LLM_VALIDATION=false          turn off the LLM judge
          <AGENT>_FALLBACK_PROVIDERS=type:model,...   e.g. ZOE_FALLBACK_PROVIDERS
          WORKFLOW_FALLBACK_PROVIDERS=type:model,...  for every agent
+         CONFIDENCE_THRESHOLD                   score an answer needs to pass
+         MAX_VALIDATION_ATTEMPTS                answer attempts when the agent
+                                                gives no ProcessingSpec
 
 Agents named in the user story that are not in the codebase yet (Bard; the
 FAQ bot, which runs as its own app in faq-bot-rag/) get a profile as soon as
@@ -19,10 +22,10 @@ they become Brain plugins - add an entry to BUILTIN_PROFILES.
 
 import copy
 import logging
-import os
 from typing import Any, Dict, List, Optional
 
 from ..specs import WorkflowProfile, ProviderSpec
+from . import workflow_settings
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +43,6 @@ BUILTIN_PROFILES: Dict[str, WorkflowProfile] = {
         safety_checks=True,
     ),
 }
-
-_FALSE = {"0", "false", "no", "off"}
 
 
 def parse_provider_list(raw: Optional[str], template: Optional[Any] = None) -> List[ProviderSpec]:
@@ -86,7 +87,7 @@ def _default_fallbacks(primary: Optional[Any]) -> List[ProviderSpec]:
     Only applies when the OpenRouter provider exists, so a key in .env cannot
     add a fallback this build is unable to call.
     """
-    if not os.getenv("OPENROUTER_API_KEY") or primary is None or not _openrouter_registered():
+    if not workflow_settings.current().openrouter_api_key or primary is None or not _openrouter_registered():
         return []
     if getattr(primary, "provider_type", None) == "openrouter" and getattr(primary, "model", None) == "openrouter/free":
         return []
@@ -98,13 +99,17 @@ def resolve_workflow_profile(specs: Any) -> WorkflowProfile:
     agent_meta = getattr(specs, "agent_metadata", None) or {}
     agent_type = str(agent_meta.get("agent_type") or DEFAULT_AGENT_TYPE).lower()
 
+    cfg = workflow_settings.current()
     base = BUILTIN_PROFILES.get(agent_type) or BUILTIN_PROFILES[DEFAULT_AGENT_TYPE]
     profile = copy.deepcopy(base)
     profile.agent_type = agent_type
+    profile.confidence_threshold = cfg.confidence_threshold
 
     # 2. What the agent asked for in its ProcessingSpec
     processing = getattr(specs, "processing", None)
-    if processing is not None:
+    if processing is None:
+        profile.max_iterations = max(1, int(cfg.max_validation_attempts))
+    else:
         if getattr(processing, "max_iterations", None):
             profile.max_iterations = max(1, int(processing.max_iterations))
         if getattr(processing, "timeout_seconds", None):
@@ -112,12 +117,23 @@ def resolve_workflow_profile(specs: Any) -> WorkflowProfile:
         if getattr(processing, "enable_safety_checks", None) is not None:
             profile.safety_checks = bool(processing.enable_safety_checks)
 
-    # 3. Environment overrides
-    if os.getenv("WORKFLOW_LLM_VALIDATION", "").strip().lower() in _FALSE:
+    # 3. Settings
+    if not cfg.workflow_llm_validation:
         profile.llm_validation = False
+    # The workflow is the only place provider calls are retried (the
+    # ResilientProvider's own retry is set to one attempt), so the shared
+    # PROVIDER_RETRY_* settings, when set, control it here.
+    explicitly_set = getattr(cfg, "model_fields_set", set())
+    if "provider_retry_max_attempts" in explicitly_set:
+        profile.provider_retry_attempts = max(1, int(cfg.provider_retry_max_attempts))
+    if "provider_retry_base_delay_seconds" in explicitly_set:
+        profile.retry_initial_interval = float(cfg.provider_retry_base_delay_seconds)
+    if "provider_retry_max_delay_seconds" in explicitly_set:
+        profile.retry_max_interval = float(cfg.provider_retry_max_delay_seconds)
 
     primary = getattr(specs, "provider", None)
-    raw = os.getenv(f"{agent_type.upper()}_FALLBACK_PROVIDERS") or os.getenv("WORKFLOW_FALLBACK_PROVIDERS")
+    agent_raw = getattr(cfg, f"{agent_type}_fallback_providers", None)
+    raw = agent_raw if agent_raw is not None else cfg.workflow_fallback_providers
     if raw is not None:
         profile.fallback_providers = parse_provider_list(raw, template=primary)
     elif not profile.fallback_providers:

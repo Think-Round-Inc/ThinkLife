@@ -24,8 +24,21 @@ Failure handling (see docs/workflows/README.md for the full table):
     "escalated", and the reason in the response metadata
 
 Checkpointing: the graph is compiled with a checkpointer (SQLite by default,
-see workflow_checkpoint.py) and thread_id = execution_id, so an interrupted
-run can be resumed with resume_execution().
+see workflow_checkpoint.py) and thread_id = execution_id, so a run that
+crashed or was cut off by the hard time cap can be resumed with
+resume_execution().
+
+Shared setup (Epic 5, US 5.1/5.2): every provider call goes through
+managed_provider and the engine's provider_semaphore
+(MAX_CONCURRENT_PROVIDER_CALLS). Retries happen in one place, the workflow:
+ResilientProvider's own retries are turned off for workflow calls, while its
+circuit breaker stays on (an open circuit goes straight to the fallback
+model). Data sources and tools run concurrently, tools through
+run_tool_with_retry. Settings and API keys come from config/settings.py.
+
+Streaming: stream_execution() runs the same preparation steps, buffers the
+whole reply (with the same retries and fallback models), checks it with the
+output policies, and only then sends it to the client in chunks.
 
 Observability (Epic 4): every run reports per-stage latency and real token
 cost. Each node returns the seconds it took and the dollars it spent; reducers
@@ -34,31 +47,33 @@ them into metadata.latency_ms / metadata.actual_cost_usd. Langfuse spans carry
 the model, token usage and prompt version (helpers in evaluation/ are no-ops
 when tracing is off).
 
-Compatibility: uses only LangGraph features present in both 0.6 (what
-Python 3.9 installs) and 1.x, so it runs on Python 3.9 through 3.13.
-
 Only plain, serialisable data lives in WorkflowState. The live request and
 agent specs travel in LangGraph's runtime context (WorkflowContext), which is
-not checkpointed.
+not checkpointed. Nodes can also be called directly with the request and
+specs in the state dict (stream_execution and some tests do this).
 """
 
 import asyncio
+import dataclasses
 import logging
 import operator
-import os
 import random
 import re
 import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Annotated, Dict, List, Optional, TypedDict
+from types import SimpleNamespace
+from typing import Any, Annotated, AsyncGenerator, Dict, List, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
+from ..lifecycle import DEFAULT_TOOL_TIMEOUT_SECONDS, managed_data_source, managed_provider
+from ..resilience import ResilientProvider, run_tool_with_retry
 from ..specs import WorkflowProfile, WorkflowStatus
-from .workflow_checkpoint import create_checkpointer, keep_completed_checkpoints
+from . import workflow_settings
+from .workflow_checkpoint import create_checkpointer, keep_completed_checkpoints, prune_stale_checkpoints
 from .workflow_errors import (
     PolicyBlockedError,
     ProviderUnavailableError,
@@ -91,7 +106,7 @@ except ImportError:
 # Bump on any change to the graph's nodes or edges, and regenerate the
 # diagrams (python scripts/export_workflow_diagrams.py). Stamped into every
 # response's metadata so each answer can be traced to a graph version.
-WORKFLOW_VERSION = "1.1.0"
+WORKFLOW_VERSION = "1.2.0"
 
 # Node names - one place, used by the graph, the routers and the docs.
 NODE_INITIALIZE = "initialize"
@@ -124,7 +139,7 @@ _ESCALATIONS_ANSWERED = {ESCALATION_POLICY_BLOCK, ESCALATION_QUALITY_EXHAUSTED}
 
 _LOW_CONFIDENCE_MESSAGE = "I'm not confident I can provide an accurate answer to that question right now."
 
-_RECENT_EXECUTIONS_LIMIT = 200
+_MAX_TRACKED_EXECUTIONS = 500
 
 # Stage names for the latency breakdown (Epic 4). Fallback models count as
 # llm_generation: it is still time spent waiting for an answer.
@@ -149,6 +164,10 @@ def _add_stage_durations(current: Optional[Dict[str, float]], new: Optional[Dict
     for stage, seconds in (new or {}).items():
         total[stage] = total.get(stage, 0.0) + seconds
     return total
+
+
+# WorkflowState keys whose reducer is operator.add (lists appended by each node)
+_APPENDED_KEYS = {"data_source_results", "tool_results", "errors", "execution_steps", "failures"}
 
 
 class WorkflowState(TypedDict, total=False):
@@ -200,6 +219,7 @@ class WorkflowState(TypedDict, total=False):
     failures: Annotated[List[Dict[str, Any]], operator.add]
     escalation_reason: Optional[str]
     safety: Optional[Dict[str, Any]]
+    interrupted: bool  # cut off by the hard time cap before the graph finished; resumable
 
     # Observability (Epic 4). Nodes return only their own share; the reducers
     # sum across quality retries and fallbacks. latency_ms is the rounded
@@ -231,17 +251,41 @@ class WorkflowEngine:
         self.checkpointer = None
         self._checkpoint_conn = None
         self._graphs: Dict[tuple, Any] = {}
-        self._recent: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        # Recent runs, newest last. Graph runs keep a summary without message
+        # content; streaming runs also keep the text that was sent.
+        self.executions: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._executions_lock = asyncio.Lock()
+        self._max_tracked_executions = _MAX_TRACKED_EXECUTIONS
         self._policy_validator = None
         self._initialized = False
+        self._loop = None  # event loop the checkpoint store's connection belongs to
         self.graph = None  # graph for the default profile, kept for callers that inspect it
+        # Bounds provider calls in flight across the process (US 5.x)
+        self.provider_semaphore = asyncio.Semaphore(workflow_settings.current().max_concurrent_provider_calls)
 
     async def initialize(self):
-        if self._initialized:
+        loop = asyncio.get_running_loop()
+        if self._initialized and (self._loop is loop or self._checkpoint_conn is None):
             return
+        if self._initialized:
+            # The shared engine is now used from a different event loop (tests
+            # that each run their own loop). The SQLite connection belongs to
+            # the old loop and cannot be used or closed from this one, so a
+            # new one is opened on the same file. (An in-memory store has no
+            # connection and is kept as it is.)
+            logger.debug("Workflow engine moved to a new event loop; reopening its checkpoint store")
+            self._checkpoint_conn = None
+            self._graphs.clear()
+        self._loop = loop
         self.checkpointer, self._checkpoint_conn = await create_checkpointer(
             self._checkpointer_kind, self._checkpoint_path
         )
+        try:
+            await prune_stale_checkpoints(
+                self.checkpointer, workflow_settings.current().workflow_checkpoint_max_age_hours
+            )
+        except Exception:
+            logger.exception("Could not prune old workflow checkpoints")
         self.graph = self.get_graph(WorkflowProfile())
         self._initialized = True
         logger.info("Workflow Engine initialized (workflow v%s)", WORKFLOW_VERSION)
@@ -324,8 +368,7 @@ class WorkflowEngine:
 
     @observe(name="workflow_execute_plan")
     async def execute_plan(self, plan: Any, request: Any) -> Dict[str, Any]:
-        if not self._initialized:
-            await self.initialize()
+        await self.initialize()  # no-op when already initialized on this event loop
 
         execution_id = str(uuid.uuid4())
         specs = plan.optimized_specs
@@ -379,12 +422,14 @@ class WorkflowEngine:
 
     async def resume_execution(self, execution_id: str, plan: Any, request: Any) -> Dict[str, Any]:
         """
-        Resume an interrupted run from its last checkpoint. The caller passes
-        the original plan and request again: they are runtime context, not
-        checkpointed state.
+        Resume a run from its last checkpoint: one that failed (a bug or crash
+        in a node) or was cut off by the hard time cap. Steps that finished are
+        not run again. Runs that reached finalize, including ones escalated
+        because the time budget ran out between steps, have nothing left to
+        resume. The caller passes the original plan and request again: they
+        are runtime context, not checkpointed state.
         """
-        if not self._initialized:
-            await self.initialize()
+        await self.initialize()
         if self.checkpointer is None:
             raise RuntimeError("Checkpointing is disabled (WORKFLOW_CHECKPOINTER=none); cannot resume")
 
@@ -417,7 +462,135 @@ class WorkflowEngine:
                     return self._summary(snapshot.values, resumable=bool(snapshot.next))
             except Exception:
                 logger.debug("No checkpoint for %s", execution_id, exc_info=True)
-        return self._recent.get(execution_id)
+        return self.executions.get(execution_id)
+
+    async def stream_execution(self, specs: Any, request: Any) -> AsyncGenerator[str, None]:
+        """
+        Streaming counterpart to execute_plan (US 5.1), on the US 1.1 workflow.
+
+        Runs the same preparation steps (data sources and tools in parallel,
+        gather_context, build_messages), then gets the reply with the same
+        transient retries and fallback models as call_provider. The whole
+        reply is buffered and checked by the output policies before the first
+        chunk is sent, so blocked content never reaches the client. Because
+        nothing is sent until then, retrying is safe. If every provider fails,
+        the error is raised for the caller to report (the SSE endpoint sends
+        an error frame).
+        """
+        profile = resolve_workflow_profile(specs)
+        ctx = WorkflowContext(request=request, specs=specs, profile=profile)
+        runtime = SimpleNamespace(context=ctx)
+        execution_id = str(uuid.uuid4())
+        start_time = time.time()
+        state: Dict[str, Any] = {
+            "execution_id": execution_id,
+            "agent_type": profile.agent_type,
+            "workflow_version": WORKFLOW_VERSION,
+            "use_data_sources": bool(getattr(specs, "data_sources", None) and any(d.enabled for d in specs.data_sources)),
+            "use_tools": bool(getattr(specs, "tools", None) and any(t.enabled for t in specs.tools)),
+            "data_source_results": [], "tool_results": [], "messages": [],
+            "context": {"session_id": getattr(getattr(request, "user_context", None), "session_id", None)},
+            "final_content": None, "provider_used": None, "errors": [], "execution_steps": [], "failures": [],
+            "status": WorkflowStatus.RUNNING.value, "start_time": start_time,
+            "deadline": start_time + profile.run_timeout_seconds, "end_time": None,
+            "validation_attempts": 0, "confidence_score": 0.0, "escalation_reason": None, "safety": None,
+            "stage_durations": {},
+        }
+        delivered: List[str] = []
+        try:
+            self._merge(state, await self._initialize_node(state))
+            branches = []
+            if state["use_data_sources"]:
+                branches.append(self._query_data_sources_node(state, runtime))
+            if state["use_tools"]:
+                branches.append(self._execute_tools_node(state, runtime))
+            for update in await asyncio.gather(*branches):
+                self._merge(state, update)
+            self._merge(state, await self._gather_context_node(state))
+            self._merge(state, await self._build_messages_node(state, runtime))
+
+            stage_t0 = time.perf_counter()
+            try:
+                parts, provider_used = await self._buffer_reply_with_fallback(state, ctx)
+            finally:
+                self._merge(state, {"stage_durations": {STAGE_LLM_GENERATION: time.perf_counter() - stage_t0}})
+            state["provider_used"] = provider_used
+
+            # Outside the provider context: a slow client must not hold a semaphore slot.
+            chunks = parts
+            validator = self._get_policy_validator()
+            if validator is not None:
+                report = validator.validate(
+                    "".join(parts), {"retrieved_context": self._format_data_source_context(state)}
+                )
+                state["safety"] = {
+                    "checked": True, "is_safe": report.is_safe,
+                    "failed_policies": [r.policy_name for r in report.failed_policies()],
+                    "fallback_used": report.fallback_used,
+                }
+                if not report.is_safe:
+                    chunks = [report.final_output]
+                    state["escalation_reason"] = ESCALATION_POLICY_BLOCK
+            for chunk in chunks:
+                if chunk:
+                    delivered.append(chunk)
+                    yield chunk
+            state["status"] = (WorkflowStatus.ESCALATED.value if state["escalation_reason"]
+                               else WorkflowStatus.COMPLETED.value)
+        finally:
+            state["end_time"] = time.time()
+            if state["status"] == WorkflowStatus.RUNNING.value:
+                state["status"] = WorkflowStatus.FAILED.value
+            record = self._summary(state)
+            record["mode"] = "stream"
+            record["final_content"] = "".join(delivered)  # what the client was sent
+            record["latency_ms"] = self._latency_breakdown(state)
+            await self._record_execution(execution_id, record)
+
+    async def _buffer_reply_with_fallback(self, state: Dict[str, Any], ctx: WorkflowContext):
+        """Primary provider with transient retries, then each fallback model once."""
+        profile = ctx.profile
+        messages = state.get("messages") or []
+        primary = getattr(ctx.specs, "provider", None)
+        if primary is None:
+            raise ProviderUnavailableError("No provider specified")
+
+        candidates = [(primary, profile.provider_retry_attempts)]
+        candidates += [(spec, 1) for spec in profile.fallback_providers]
+        last_error: Optional[BaseException] = None
+        for spec, attempts in candidates:
+            if last_error is not None and _deadline_passed(state):
+                break
+            label = f"{spec.provider_type}:{getattr(spec, 'model', None) or 'default'}"
+            try:
+                parts = await self._retry_transient(
+                    lambda spec=spec: self._buffer_reply(spec, messages),
+                    attempts=attempts, profile=profile, deadline=state.get("deadline"),
+                )
+                return parts, label
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                last_error = e
+                logger.warning("Streaming reply from %s failed (%s): %s", label, failure_kind(e), e)
+                self._merge(state, {
+                    "failures": [{"node": "stream", "kind": failure_kind(e), "detail": f"{label}: {str(e)[:250]}"}],
+                    "errors": [f"Provider failure ({failure_kind(e)}): {e}"],
+                })
+        raise last_error if last_error is not None else ProviderUnavailableError("No provider answered")
+
+    @staticmethod
+    def _merge(state: Dict[str, Any], update: Optional[Dict[str, Any]]) -> None:
+        """Apply a node's update outside the graph, with the same reducers as WorkflowState."""
+        for key, value in (update or {}).items():
+            if key in _APPENDED_KEYS:
+                state[key] = list(state.get(key) or []) + list(value or [])
+            elif key == "stage_durations":
+                state[key] = _add_stage_durations(state.get(key), value)
+            elif key == "total_cost_usd":
+                state[key] = (state.get(key) or 0.0) + (value or 0.0)
+            else:
+                state[key] = value
 
     async def shutdown(self):
         if self._checkpoint_conn is not None:
@@ -427,6 +600,7 @@ class WorkflowEngine:
                 logger.exception("Error closing workflow checkpoint store")
             self._checkpoint_conn = None
         self._initialized = False
+        self._loop = None
         self._graphs.clear()
         logger.info("Workflow Engine shutdown")
 
@@ -455,7 +629,10 @@ class WorkflowEngine:
         except asyncio.TimeoutError:
             logger.warning("Workflow %s hit its hard time cap (%.0fs); escalating", execution_id, hard_cap)
             state = await self._latest_state(graph, config, graph_input)
-            return self._escalated_state(state, ESCALATION_TIMEOUT, f"Run exceeded {hard_cap:.0f}s")
+            state = self._escalated_state(state, ESCALATION_TIMEOUT, f"Run exceeded {hard_cap:.0f}s")
+            # The graph stopped mid-step, so its checkpoint can still be resumed.
+            state["interrupted"] = True
+            return state
         except Exception as e:
             logger.exception("Graph execution error in %s", execution_id)
             state = await self._latest_state(graph, config, graph_input)
@@ -488,12 +665,44 @@ class WorkflowEngine:
 
     async def _complete(self, execution_id: str, final_state: WorkflowState, profile: WorkflowProfile) -> Dict[str, Any]:
         result = self._to_result(execution_id, final_state, profile)
+        self._apply_output_guardrails(result, final_state)
         # Finished runs drop their checkpoints (they hold the prompt, incl. user
-        # context); failed runs keep them so they can be resumed.
-        if final_state.get("status") != WorkflowStatus.FAILED.value:
+        # context); failed and interrupted runs keep them so they can be
+        # resumed, until prune_stale_checkpoints removes them.
+        if not self._is_resumable(final_state):
             await self._delete_checkpoint(execution_id)
-        self._remember(execution_id, self._summary(final_state, resumable=result["metadata"]["resumable"]))
+        await self._record_execution(execution_id, self._summary(final_state, resumable=result["metadata"]["resumable"]))
         return result
+
+    @staticmethod
+    def _is_resumable(state: Dict[str, Any]) -> bool:
+        return state.get("status") == WorkflowStatus.FAILED.value or bool(state.get("interrupted"))
+
+    def _apply_output_guardrails(self, result: Dict[str, Any], state: Dict[str, Any]) -> None:
+        """
+        US 2.2 output guardrails on the final result, as on staging: schema
+        check, then policy check of the content. check_safety has usually
+        blocked unsafe output already; its verdict is kept in
+        metadata.guardrails so callers see which policy fired.
+        """
+        validator = self._get_policy_validator()
+        if validator is None:
+            return
+        try:
+            result.update(validator.validate_result(
+                result, {"retrieved_context": self._format_data_source_context(state)}
+            ))
+        except Exception:
+            logger.exception("Output guardrail check failed")
+            return
+        result.pop("_guardrails_report", None)  # dataclass, not JSON serialisable
+        safety = state.get("safety") or {}
+        if safety.get("checked") and not safety.get("is_safe"):
+            result.setdefault("metadata", {})["guardrails"] = {
+                "is_safe": False,
+                "fallback_used": True,
+                "failed_policies": list(safety.get("failed_policies") or []),
+            }
 
     async def _delete_checkpoint(self, execution_id: str):
         if self.checkpointer is None or keep_completed_checkpoints():
@@ -519,6 +728,7 @@ class WorkflowEngine:
             success = has_content and reason in _ESCALATIONS_ANSWERED
         else:
             success = has_content
+        success = bool(success)  # the US 2.2 schema check needs a real bool
 
         start = state.get("start_time") or time.time()
         return {
@@ -526,7 +736,7 @@ class WorkflowEngine:
             "content": final_content or "",
             "execution_id": execution_id,
             "status": status,
-            "confidence": state.get("confidence_score", 0.0),
+            "confidence": float(state.get("confidence_score") or 0.0),
             "metadata": {
                 "workflow_version": state.get("workflow_version", WORKFLOW_VERSION),
                 "agent_type": state.get("agent_type", profile.agent_type),
@@ -542,7 +752,7 @@ class WorkflowEngine:
                 "provider_used": state.get("provider_used"),
                 "escalation": {"reason": reason, "flagged_for_review": True} if reason else None,
                 "safety": state.get("safety"),
-                "resumable": status == WorkflowStatus.FAILED.value and self.checkpointer is not None,
+                "resumable": self._is_resumable(state) and self.checkpointer is not None,
                 # Epic 4: read by Zoe's trace metadata and Cortex analytics. A run
                 # that never reached finalize (hard timeout, graph error) still
                 # reports the stages it completed.
@@ -578,11 +788,13 @@ class WorkflowEngine:
             "resumable": resumable,
         }
 
-    def _remember(self, execution_id: str, summary: Dict[str, Any]):
-        self._recent[execution_id] = summary
-        self._recent.move_to_end(execution_id)
-        while len(self._recent) > _RECENT_EXECUTIONS_LIMIT:
-            self._recent.popitem(last=False)
+    async def _record_execution(self, execution_id: str, record: Dict[str, Any]) -> None:
+        """Keep a run's record, dropping the oldest past _max_tracked_executions."""
+        async with self._executions_lock:
+            self.executions[execution_id] = record
+            self.executions.move_to_end(execution_id)
+            while len(self.executions) > self._max_tracked_executions:
+                self.executions.popitem(last=False)
 
     def _tag_trace(self, execution_id: str, profile: WorkflowProfile):
         """Put the workflow version and profile on the Langfuse span (no-op when tracing is off)."""
@@ -595,18 +807,34 @@ class WorkflowEngine:
     # Nodes
     # ------------------------------------------------------------------ #
 
+    @staticmethod
+    def _context(state: Dict[str, Any], runtime: Optional[Any]) -> WorkflowContext:
+        """
+        The run's request, specs and profile. Inside the graph they come from
+        LangGraph's runtime context; when a node is called directly
+        (stream_execution, tests) they are read from the state dict.
+        """
+        ctx = getattr(runtime, "context", None) if runtime is not None else None
+        if ctx is not None:
+            return ctx
+        specs = state.get("specs")
+        return WorkflowContext(request=state.get("request"), specs=specs, profile=resolve_workflow_profile(specs))
+
     @observe(name="workflow_node_initialize")
     async def _initialize_node(self, state: WorkflowState) -> Dict[str, Any]:
         return {"execution_steps": [NODE_INITIALIZE]}
 
     @observe(name="workflow_node_query_data_sources", as_type="retriever", capture_input=False, capture_output=False)
-    async def _query_data_sources_node(self, state: WorkflowState, runtime: Runtime[WorkflowContext]) -> Dict[str, Any]:
+    async def _query_data_sources_node(self, state: WorkflowState,
+                                       runtime: Optional[Runtime[WorkflowContext]] = None) -> Dict[str, Any]:
         """
-        Queries each enabled data source, retrying transient errors with the
-        same backoff as call_provider. A source that still fails is recorded
-        and the run continues without its context.
+        Queries the enabled data sources concurrently, each through
+        managed_data_source (always closed) and retrying transient errors with
+        the same backoff as call_provider. A source that still fails is
+        recorded and the run continues without its context.
         """
-        request, specs, profile = runtime.context.request, runtime.context.specs, runtime.context.profile
+        ctx = self._context(state, runtime)
+        request, specs, profile = ctx.request, ctx.specs, ctx.profile
         stage_t0 = time.perf_counter()
         results: List[Dict[str, Any]] = []
         errors: List[str] = []
@@ -625,6 +853,22 @@ class WorkflowEngine:
                 "stage_durations": {STAGE_RETRIEVAL: time.perf_counter() - stage_t0},
             }
 
+        async def query_source(ds_spec, source_name, query_text):
+            ds_config = ds_spec.config or {}
+
+            async def query_once():
+                config = DataSourceConfig(source_id="vector_db", source_type=DataSourceType.VECTOR_DB, config=ds_config)
+                async with managed_data_source(create_vector_data_source(config), ds_config) as source:
+                    query_res = await source.query(
+                        query=query_text,
+                        context={"filter": ds_config.get("filter")},
+                        k=ds_spec.limit or 5,
+                    )
+                return {"source": source_name, "results": query_res, "count": len(query_res)}
+
+            return await self._retry_transient(query_once, attempts=profile.data_source_retry_attempts, profile=profile)
+
+        pending = []
         for ds_spec in specs.data_sources:
             if not ds_spec.enabled:
                 continue
@@ -634,35 +878,22 @@ class WorkflowEngine:
             if not registry.check_data_source_available("vector_db"):
                 results.append({"source": source_name, "error": "Not available"})
                 continue
-
-            ds_config = ds_spec.config or {}
             query_text = ds_spec.query or request.message
             query_texts.append(query_text)
+            pending.append((ds_spec, source_name, query_text))
 
-            async def query_once(ds_spec=ds_spec, ds_config=ds_config, source_name=source_name, query_text=query_text):
-                config = DataSourceConfig(source_id="vector_db", source_type=DataSourceType.VECTOR_DB, config=ds_config)
-                vector_source = create_vector_data_source(config)
-                if not await vector_source.initialize(ds_config):
-                    return {"source": source_name, "error": "Initialization failed"}
-                try:
-                    query_res = await vector_source.query(
-                        query=query_text,
-                        context={"filter": ds_config.get("filter")},
-                        k=ds_spec.limit or 5,
-                    )
-                finally:
-                    await vector_source.close()
-                return {"source": source_name, "results": query_res, "count": len(query_res)}
-
-            try:
-                results.append(await self._retry_transient(
-                    query_once, attempts=profile.data_source_retry_attempts, profile=profile
-                ))
-            except Exception as e:
-                logger.warning("Data source query failed for %s: %s", ds_spec.source_type, e)
-                errors.append(f"DS Error: {e}")
-                failures.append({"node": NODE_QUERY_DATA_SOURCES, "kind": failure_kind(e), "detail": str(e)[:300]})
-                results.append({"source": source_name, "error": str(e)})
+        # Sources are independent of each other, so they are queried at the same time.
+        outcomes = await asyncio.gather(*(query_source(*args) for args in pending), return_exceptions=True)
+        for (ds_spec, source_name, _), outcome in zip(pending, outcomes):
+            if isinstance(outcome, BaseException):
+                if isinstance(outcome, asyncio.CancelledError):
+                    raise outcome
+                logger.warning("Data source query failed for %s: %s", ds_spec.source_type, outcome)
+                errors.append(f"DS Error: {outcome}")
+                failures.append({"node": NODE_QUERY_DATA_SOURCES, "kind": failure_kind(outcome), "detail": str(outcome)[:300]})
+                results.append({"source": source_name, "error": str(outcome)})
+            else:
+                results.append(outcome)
 
         update_current_span(
             input=query_texts[0] if len(query_texts) == 1 else query_texts,
@@ -678,28 +909,68 @@ class WorkflowEngine:
         }
 
     @observe(name="workflow_node_execute_tools")
-    async def _execute_tools_node(self, state: WorkflowState, runtime: Runtime[WorkflowContext]) -> Dict[str, Any]:
+    async def _execute_tools_node(self, state: WorkflowState,
+                                  runtime: Optional[Runtime[WorkflowContext]] = None) -> Dict[str, Any]:
+        """
+        Runs the enabled tools concurrently (US 5.x), each through
+        run_tool_with_retry with a timeout. A failing tool is recorded and
+        the run continues with the others.
+        """
+        ctx = self._context(state, runtime)
         results: List[Dict[str, Any]] = []
         errors: List[str] = []
         try:
-            from ..tools import get_tool_registry
-            registry = get_tool_registry()
-            for tool in runtime.context.specs.tools:
-                if not tool.enabled:
-                    continue
-                with start_span(f"tool.{tool.name}", as_type="tool", input={"tool": tool.name}) as span:
-                    if registry.check_tool_available(tool.name):
-                        # Tool execution is still a placeholder in the Brain (unchanged by US 1.1)
-                        tool_result = {"tool": tool.name, "status": "executed", "result": "Tool execution placeholder"}
-                    else:
-                        tool_result = {"tool": tool.name, "error": "Not available"}
+            enabled = [t for t in (getattr(ctx.specs, "tools", None) or []) if t.enabled]
+
+            async def traced(tool_spec):
+                with start_span(f"tool.{tool_spec.name}", as_type="tool", input={"tool": tool_spec.name}) as span:
+                    outcome = await self._execute_one_tool(tool_spec, ctx.request)
                     if span is not None:
-                        span.update(output=tool_result)
-                    results.append(tool_result)
+                        span.update(output=outcome)
+                    return outcome
+
+            outcomes = await asyncio.gather(*(traced(t) for t in enabled), return_exceptions=True)
+            for tool_spec, outcome in zip(enabled, outcomes):
+                if isinstance(outcome, BaseException):
+                    if isinstance(outcome, asyncio.CancelledError):
+                        raise outcome
+                    logger.error("Tool '%s' execution failed: %s", tool_spec.name, outcome)
+                    results.append({"tool": tool_spec.name, "error": str(outcome)})
+                else:
+                    results.append(outcome)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.exception("Tool execution node error")
             errors.append(str(e))
         return {"execution_steps": [NODE_EXECUTE_TOOLS], "tool_results": results, "errors": errors}
+
+    async def _execute_one_tool(self, tool_spec: Any, request: Any) -> Dict[str, Any]:
+        """Run one tool (unchanged from US 5.x): create it, fill `query`, retry transient failures."""
+        from ..tools import create_tool, get_tool_registry
+
+        if not get_tool_registry().check_tool_available(tool_spec.name):
+            return {"tool": tool_spec.name, "error": "Not available"}
+        try:
+            tool_instance = create_tool(tool_spec.name, getattr(tool_spec, "config", None))
+        except (ValueError, ImportError) as e:
+            logger.warning("Tool '%s' available but not runnable: %s", tool_spec.name, e)
+            return {"tool": tool_spec.name, "error": "Not available"}
+
+        call_kwargs = dict(getattr(tool_spec, "required_params", None) or {})
+        if "query" in tool_instance.get_parameters() and "query" not in call_kwargs:
+            call_kwargs["query"] = getattr(request, "message", "")
+        try:
+            tool_result = await run_tool_with_retry(tool_instance, DEFAULT_TOOL_TIMEOUT_SECONDS, **call_kwargs)
+        except asyncio.TimeoutError:
+            logger.warning("Tool '%s' timed out", tool_spec.name)
+            return {"tool": tool_spec.name, "error": "Tool execution timed out"}
+        except Exception as e:
+            logger.exception("Tool '%s' execution failed", tool_spec.name)
+            return {"tool": tool_spec.name, "error": str(e)}
+        if tool_result.success:
+            return {"tool": tool_spec.name, "status": "executed", "result": tool_result.content}
+        return {"tool": tool_spec.name, "error": tool_result.error or "Tool execution failed"}
 
     @observe(name="workflow_node_gather_context")
     async def _gather_context_node(self, state: WorkflowState) -> Dict[str, Any]:
@@ -712,8 +983,10 @@ class WorkflowEngine:
         return {"execution_steps": [NODE_GATHER_CONTEXT], "context": context}
 
     @observe(name="workflow_node_build_messages")
-    async def _build_messages_node(self, state: WorkflowState, runtime: Runtime[WorkflowContext]) -> Dict[str, Any]:
-        request, specs = runtime.context.request, runtime.context.specs
+    async def _build_messages_node(self, state: WorkflowState,
+                                   runtime: Optional[Runtime[WorkflowContext]] = None) -> Dict[str, Any]:
+        ctx = self._context(state, runtime)
+        request, specs = ctx.request, ctx.specs
         messages: List[Dict[str, str]] = []
         errors: List[str] = []
 
@@ -767,16 +1040,18 @@ class WorkflowEngine:
     # default would log the whole WorkflowState and runtime context, and would
     # overwrite the precise input/output that _record_generation sets.
     @observe(name="workflow_node_call_provider", as_type="generation", capture_input=False, capture_output=False)
-    async def _call_provider_node(self, state: WorkflowState, runtime: Runtime[WorkflowContext]) -> Dict[str, Any]:
+    async def _call_provider_node(self, state: WorkflowState,
+                                  runtime: Optional[Runtime[WorkflowContext]] = None) -> Dict[str, Any]:
         """
         One LLM answer. Transient errors (timeout, 429, 5xx, dropped connection,
         empty reply) are retried with exponential backoff, up to
         profile.provider_retry_attempts and never past the run's time budget.
         If it still fails, the route is set to a fallback model or escalation.
         """
-        profile = runtime.context.profile
+        ctx = self._context(state, runtime)
+        profile = ctx.profile
         stage_t0 = time.perf_counter()
-        spec = self._active_provider_spec(state, runtime.context)
+        spec = self._active_provider_spec(state, ctx)
         if spec is None:
             return self._provider_failure(state, ProviderUnavailableError("No provider specified"), stage_t0)
         label = f"{spec.provider_type}:{spec.model or 'default'}"
@@ -800,7 +1075,7 @@ class WorkflowEngine:
         except Exception as exc:  # retries spent, not retryable, or a bug in a provider
             return self._provider_failure(state, exc, stage_t0)
 
-        cost = self._record_generation(spec, state.get("messages") or [], response, runtime.context)
+        cost = self._record_generation(spec, state.get("messages") or [], response, ctx)
         return {
             "execution_steps": [NODE_CALL_PROVIDER],
             "llm_response": response,
@@ -831,9 +1106,11 @@ class WorkflowEngine:
         return update
 
     @observe(name="workflow_node_fallback_provider", as_type="generation", capture_input=False, capture_output=False)
-    async def _fallback_provider_node(self, state: WorkflowState, runtime: Runtime[WorkflowContext]) -> Dict[str, Any]:
+    async def _fallback_provider_node(self, state: WorkflowState,
+                                      runtime: Optional[Runtime[WorkflowContext]] = None) -> Dict[str, Any]:
         """Try each remaining fallback provider once, in profile order."""
-        profile = runtime.context.profile
+        ctx = self._context(state, runtime)
+        profile = ctx.profile
         stage_t0 = time.perf_counter()
         start = (state.get("active_fallback") if state.get("active_fallback") is not None else -1) + 1
         failures: List[Dict[str, Any]] = []
@@ -856,7 +1133,7 @@ class WorkflowEngine:
                 errors.append(f"Fallback {label} failed: {e}")
                 continue
             logger.info("Fallback provider %s answered", label)
-            cost = self._record_generation(spec, state.get("messages") or [], response, runtime.context)
+            cost = self._record_generation(spec, state.get("messages") or [], response, ctx)
             return {
                 "execution_steps": [NODE_FALLBACK_PROVIDER],
                 "llm_response": response,
@@ -880,13 +1157,14 @@ class WorkflowEngine:
         }
 
     @observe(name="workflow_node_check_safety")
-    async def _check_safety_node(self, state: WorkflowState, runtime: Runtime[WorkflowContext]) -> Dict[str, Any]:
+    async def _check_safety_node(self, state: WorkflowState,
+                                 runtime: Optional[Runtime[WorkflowContext]] = None) -> Dict[str, Any]:
         """
         Output policy checks (Bhargavi's PolicyValidator, US 2.1). A BLOCK
         replaces the answer with the policy's fallback message and escalates;
         WARN-level flags are only recorded.
         """
-        profile = runtime.context.profile
+        profile = self._context(state, runtime).profile
         step = {"execution_steps": [NODE_CHECK_SAFETY]}
         if not profile.safety_checks:
             return {**step, "safety": {"checked": False, "reason": "disabled for this agent"}}
@@ -919,16 +1197,18 @@ class WorkflowEngine:
         }
 
     @observe(name="workflow_node_validate_response")
-    async def _validate_response_node(self, state: WorkflowState, runtime: Runtime[WorkflowContext]) -> Dict[str, Any]:
+    async def _validate_response_node(self, state: WorkflowState,
+                                      runtime: Optional[Runtime[WorkflowContext]] = None) -> Dict[str, Any]:
         """Score the answer; decide between accept, retry with feedback, or escalate."""
-        profile = runtime.context.profile
+        ctx = self._context(state, runtime)
+        profile = ctx.profile
         stage_t0 = time.perf_counter()
         attempts = state.get("validation_attempts", 0) + 1
         update: Dict[str, Any] = {"execution_steps": [NODE_VALIDATE_RESPONSE], "validation_attempts": attempts}
 
         response_content = state.get("final_content") or ""
         try:
-            result = await self._validate_response_quality(response_content, runtime.context.request.message, state, runtime.context)
+            result = await self._validate_response_quality(response_content, ctx.request.message, state, ctx)
         except Exception as e:
             logger.exception("Validation node error")
             result = {"is_valid": True, "confidence": profile.confidence_threshold, "mode": "validator_error"}
@@ -1124,59 +1404,114 @@ If score >= 75, the response is acceptable. Below 75, it needs improvement."""
             return ctx.profile.fallback_providers[index]
         return getattr(ctx.specs, "provider", None)
 
-    async def _invoke_provider(self, spec: Any, messages: List[Dict[str, str]],
-                               overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """
-        Create, call and close one provider. Raises a workflow error instead of
-        returning {"success": False}, so the graph can route the failure.
-        """
-        from ..providers import create_provider
-
+    @staticmethod
+    def _provider_setup(spec: Any, overrides: Optional[Dict[str, Any]] = None):
+        """(provider type, create config, call kwargs, label) for one provider spec."""
         config = spec.to_dict() if hasattr(spec, "to_dict") else {}
         p_type = config.pop("provider_type", None) or spec.provider_type
-        label = f"{p_type}:{getattr(spec, 'model', None)}"
         # Retries are owned by the workflow (visible in traces, bounded by the
         # profile); stop the SDK from retrying underneath as well.
         config.setdefault("max_retries", 0)
-        key_map = {
-            "openai": "OPENAI_API_KEY",
-            "anthropic": "ANTHROPIC_API_KEY",
-            "gemini": "GEMINI_API_KEY",
-            "openrouter": "OPENROUTER_API_KEY",
-        }
-        if p_type in key_map and "api_key" not in config:
-            config["api_key"] = os.getenv(key_map[p_type])
+        if not config.get("api_key"):
+            key = workflow_settings.current().provider_api_key(p_type)
+            if key:
+                config["api_key"] = key
 
-        try:
-            provider = create_provider(p_type, config)
-        except Exception as e:
-            raise ProviderUnavailableError(f"Cannot create provider {label}: {e}", provider=p_type, model=spec.model) from e
-        if not await provider.initialize():
-            raise ProviderUnavailableError(f"Failed to initialize provider {label}", provider=p_type, model=spec.model)
+        kwargs: Dict[str, Any] = {}
+        if getattr(spec, "model", None):
+            kwargs["model"] = spec.model
+        if getattr(spec, "temperature", None) is not None:
+            kwargs["temperature"] = spec.temperature
+        if getattr(spec, "max_tokens", None):
+            kwargs["max_tokens"] = spec.max_tokens
+        if getattr(spec, "custom_params", None):
+            kwargs.update(spec.custom_params)
+        if overrides:
+            kwargs.update(overrides)
+        return p_type, config, kwargs, f"{p_type}:{getattr(spec, 'model', None) or 'default'}"
 
-        try:
-            kwargs: Dict[str, Any] = {}
-            if spec.model:
-                kwargs["model"] = spec.model
-            if spec.temperature is not None:
-                kwargs["temperature"] = spec.temperature
-            if spec.max_tokens:
-                kwargs["max_tokens"] = spec.max_tokens
-            if spec.custom_params:
-                kwargs.update(spec.custom_params)
-            if overrides:
-                kwargs.update(overrides)
-            response = await provider.generate_response(messages=messages, **kwargs)
-        finally:
-            await provider.close()
+    @staticmethod
+    def _single_attempt(provider: Any) -> None:
+        """
+        One retry layer (Kavish's review of PR #89): create_provider wraps
+        every provider in ResilientProvider, which retries on its own. The
+        workflow already retries transient errors, so the wrapper's retries
+        are turned off for workflow calls. Its circuit breaker stays on.
+        """
+        if isinstance(provider, ResilientProvider):
+            provider.retry_policy = dataclasses.replace(provider.retry_policy, max_attempts=1)
 
+    async def _invoke_provider(self, spec: Any, messages: List[Dict[str, str]],
+                               overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """
+        One provider call through the shared setup: the provider semaphore and
+        managed_provider (always closed). Raises a workflow error instead of
+        returning {"success": False}, so the graph can route the failure.
+        """
+        p_type, config, kwargs, label = self._provider_setup(spec, overrides)
+        model = getattr(spec, "model", None)
+
+        async with self.provider_semaphore:
+            entered = False
+            try:
+                async with managed_provider(p_type, config) as provider:
+                    entered = True
+                    self._single_attempt(provider)
+                    response = await provider.generate_response(messages=messages, **kwargs)
+            except Exception as e:
+                if entered:
+                    raise
+                # Unknown type, missing SDK, missing key: retrying cannot help
+                raise ProviderUnavailableError(f"Cannot start provider {label}: {e}", provider=p_type, model=model) from e
+
+        metadata = response.get("metadata") or {}
+        if metadata.get("circuit_breaker") == "open":
+            # Too many recent failures for this provider: go to the fallback model now.
+            raise ProviderUnavailableError(f"{label} circuit is open: {metadata.get('error')}", provider=p_type, model=model)
         if not response.get("success"):
-            err = (response.get("metadata") or {}).get("error", "Unknown provider error")
-            raise classify_provider_error(err, provider=p_type, model=spec.model)
+            raise classify_provider_error(metadata.get("error", "Unknown provider error"), provider=p_type, model=model)
         if not (response.get("content") or "").strip():
             # Free models occasionally return an empty completion; another try usually works.
-            raise TransientProviderError(f"Empty response from {label}", provider=p_type, model=spec.model)
+            raise TransientProviderError(f"Empty response from {label}", provider=p_type, model=model)
         return response
+
+    async def _buffer_reply(self, spec: Any, messages: List[Dict[str, str]]) -> List[str]:
+        """
+        One streamed reply, collected in full before anything is sent. Uses the
+        provider's stream_response when it has one, else generate_response.
+        An empty reply is returned as-is (the output policy turns it into the
+        right message); provider errors are raised as workflow errors.
+        """
+        p_type, config, kwargs, label = self._provider_setup(spec)
+        model = getattr(spec, "model", None)
+        parts: List[str] = []
+
+        async with self.provider_semaphore:
+            entered = False
+            try:
+                async with managed_provider(p_type, config) as provider:
+                    entered = True
+                    self._single_attempt(provider)
+                    # ResilientProvider always has stream_response, so check what it wraps.
+                    if hasattr(getattr(provider, "_inner", provider), "stream_response"):
+                        async for chunk in provider.stream_response(messages=messages, **kwargs):
+                            if chunk:
+                                parts.append(chunk)
+                        return parts
+                    response = await provider.generate_response(messages=messages, **kwargs)
+            except Exception as e:
+                if entered:
+                    if type(e).__name__ == "CircuitOpenError":
+                        raise ProviderUnavailableError(f"{label} circuit is open: {e}", provider=p_type, model=model) from e
+                    raise
+                raise ProviderUnavailableError(f"Cannot start provider {label}: {e}", provider=p_type, model=model) from e
+
+        metadata = response.get("metadata") or {}
+        if metadata.get("circuit_breaker") == "open":
+            raise ProviderUnavailableError(f"{label} circuit is open: {metadata.get('error')}", provider=p_type, model=model)
+        if not response.get("success"):
+            raise classify_provider_error(metadata.get("error", "Unknown provider error"), provider=p_type, model=model)
+        return [response.get("content") or ""]
 
     def _record_generation(self, spec: Any, messages: List[Dict[str, str]], response: Dict[str, Any],
                            ctx: WorkflowContext) -> Optional[float]:

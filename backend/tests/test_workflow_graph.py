@@ -160,9 +160,10 @@ def test_fallback_providers_from_env_inherit_primary_settings(workflow_env, monk
 
 
 def test_agent_specific_fallback_env_wins(workflow_env, monkeypatch):
+    # Per-agent lists are settings fields (<agent>_fallback_providers in config/settings.py)
     monkeypatch.setenv("WORKFLOW_FALLBACK_PROVIDERS", "openrouter:openrouter/free")
-    monkeypatch.setenv("TEST_FALLBACK_PROVIDERS", "gemini:gemini-1.5-flash")
-    profile = resolve_workflow_profile(make_specs())
+    monkeypatch.setenv("ZOE_FALLBACK_PROVIDERS", "gemini:gemini-1.5-flash")
+    profile = resolve_workflow_profile(make_specs(agent_type="zoe"))
     assert [(p.provider_type, p.model) for p in profile.fallback_providers] == [("gemini", "gemini-1.5-flash")]
 
 

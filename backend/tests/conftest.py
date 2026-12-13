@@ -12,6 +12,10 @@ import sys
 
 import pytest
 
+# Workflow checkpoints in memory for the whole suite, so tests do not write a
+# SQLite file into backend/data/. Tests of the SQLite store choose it explicitly.
+os.environ.setdefault("WORKFLOW_CHECKPOINTER", "memory")
+
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 for path in (BACKEND_DIR, TESTS_DIR):
@@ -19,17 +23,28 @@ for path in (BACKEND_DIR, TESTS_DIR):
         sys.path.insert(0, path)
 
 _WORKFLOW_ENV = [
-    "OPENROUTER_API_KEY", "WORKFLOW_FALLBACK_PROVIDERS", "TEST_FALLBACK_PROVIDERS", "ZOE_FALLBACK_PROVIDERS",
+    "OPENROUTER_API_KEY", "WORKFLOW_FALLBACK_PROVIDERS", "ZOE_FALLBACK_PROVIDERS",
     "WORKFLOW_LLM_VALIDATION", "WORKFLOW_CHECKPOINTER", "WORKFLOW_CHECKPOINT_PATH",
-    "WORKFLOW_KEEP_COMPLETED_CHECKPOINTS", "LANGFUSE_PUBLIC_KEY",
+    "WORKFLOW_KEEP_COMPLETED_CHECKPOINTS", "WORKFLOW_CHECKPOINT_MAX_AGE_HOURS", "LANGFUSE_PUBLIC_KEY",
+    "CONFIDENCE_THRESHOLD", "MAX_VALIDATION_ATTEMPTS", "PROVIDER_RETRY_MAX_ATTEMPTS",
+    "PROVIDER_RETRY_BASE_DELAY_SECONDS", "PROVIDER_RETRY_MAX_DELAY_SECONDS",
 ]
 
 
 @pytest.fixture
 def workflow_env(monkeypatch):
-    """Clean env + a fast 'test' profile (millisecond backoff) for workflow tests."""
+    """
+    Clean env + a fast 'test' profile (millisecond backoff) for workflow tests.
+    The workflow reads a fresh Settings on every call, built from the process
+    environment only (no .env file), so monkeypatch.setenv in a test takes
+    effect and a developer's .env cannot change what the tests see.
+    """
     for name in _WORKFLOW_ENV:
         monkeypatch.delenv(name, raising=False)
+
+    from config import Settings
+    import brain.cortex.workflow_settings as workflow_settings
+    monkeypatch.setattr(workflow_settings, "current", lambda: Settings(_env_file=None))
 
     from brain.specs import WorkflowProfile
     import brain.cortex.workflow_profiles as profiles

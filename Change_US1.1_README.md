@@ -3,7 +3,7 @@
 **Epic:** 1 — Multi-Agent Orchestration & Workflow Reliability
 **Author:** Naresh Rambhatla
 **Branch:** `story/US1.1_agent_workflows`
-**PR:** <add link when the PR is opened; base `staging`>
+**PR:** https://github.com/Think-Round-Inc/ThinkLife/pull/89 (base `staging`)
 
 ## User story
 
@@ -18,19 +18,24 @@ As a system orchestrator (ThinkLife Brain), I want standardized multi-agent work
 * **Agent communication pattern.** Inside one run, steps share typed state. Between agents there is no shared state: an agent sends an `AgentMessage` and the `AgentRouter` delivers it by running the recipient's own workflow. Decision and reasons are in ADR-001.
 * **Workflow diagrams generated from the code.** A script writes the diagram and the profile table from the graph definition, and a test fails if they go stale. Every response carries the `workflow_version` that produced it.
 * **Works with Epic 4 on `staging`.** Per-stage latency, real token cost and the Langfuse span details from Epic 4 are kept and now also cover quality retries, fallback models and the parallel branches.
+* **Synced with US 5.1/5.2 (#92).** #92's engine changes are ported into this graph: settings come from `config.settings`, every provider call holds the `provider_semaphore` and uses `managed_provider`, tools run for real through `run_tool_with_retry`, data sources run at once, and `stream_execution` backs the streaming endpoint. Provider calls are retried in one place (the workflow), and an open circuit breaker sends the call straight to the fallback model.
+* **Review fixes (PR #89).** A run stopped by the hard time cap keeps its checkpoint and can be resumed. Checkpoints older than `WORKFLOW_CHECKPOINT_MAX_AGE_HOURS` (default 24) are deleted when the engine starts.
 * **Three bugs fixed on the way:** retries ignored the agent's `max_iterations` and always ran up to 5; a failed LLM judge call replaced good answers with the fallback message; Zoe's retries re-sent the same prompt without the validator's feedback.
 
 Not in this story: Bard and the FAQ bot are not Brain agents yet (see Known limitations), so today the standard workflow runs Zoe and the generic `POST /api/brain` path.
 
 ## Files touched
 
-Compared with `staging` (`2bf61a330`). All paths are under `backend/` unless shown otherwise.
+Compared with `staging` (`a08a09a`, after #92 and #94). All paths are under `backend/` unless shown otherwise.
 
 | File | Change | Why |
 | --- | --- | --- |
-| `brain/cortex/workflow_engine.py` | Changed | The standard graph: typed state with reducers, parallel branches, routing, retries, fallback, safety, escalation, resume, diagram export. Keeps Epic 4 latency, cost and tracing. |
-| `brain/cortex/workflow_profiles.py` | New | Built-in per-agent profiles and how a profile is resolved (built-in, then the agent's `ProcessingSpec`, then environment). |
-| `brain/cortex/workflow_checkpoint.py` | New | Creates the checkpoint store: `sqlite` (default), `memory`, or `none`. |
+| `brain/cortex/workflow_engine.py` | Changed | The standard graph: typed state with reducers, parallel branches, routing, retries, fallback, safety, escalation, resume, diagram export. Keeps Epic 4 latency, cost and tracing and #92's semaphore, lifecycle helpers, tool execution, output check and `stream_execution`. |
+| `brain/cortex/workflow_profiles.py` | New | Built-in per-agent profiles and how a profile is resolved (built-in, then the agent's `ProcessingSpec`, then settings). |
+| `brain/cortex/workflow_checkpoint.py` | New | Creates the checkpoint store (`sqlite` by default, `memory`, or `none`) and prunes old checkpoints. |
+| `brain/cortex/workflow_settings.py` | New | One function the workflow uses to read `config.settings`, so tests can supply fresh settings. |
+| `config/settings.py` | Changed | Adds the `WORKFLOW_*` and `ZOE_FALLBACK_PROVIDERS` fields. |
+| `docs/release/environment-contract.json` (repo root) | Changed | Lists the new settings for the release check. |
 | `brain/cortex/workflow_errors.py` | New | Error types and the classifier that decides if a provider error is worth retrying. |
 | `brain/cortex/agent_router.py` | New | Registry of agents and delivery of `AgentMessage`s between them, with a hop limit. |
 | `brain/cortex/cortex.py` | Changed | Adds `resume_execution`, `dispatch_agent_message`, `get_execution`. Epic 4 methods unchanged. |
@@ -53,6 +58,7 @@ Compared with `staging` (`2bf61a330`). All paths are under `backend/` unless sho
 | `tests/test_agent_router.py` | New | Hand-off, chained hand-off, hop limit, refusals (6 tests). |
 | `tests/test_workflow_diagrams.py` | New | Generated docs match the code (3 tests). |
 | `tests/test_workflow_observability.py` | New | Latency and cost on the new graph; `POST /api/brain` end to end (9 tests). |
+| `tests/test_workflow_shared_setup.py` | New | One retry layer, circuit breaker to fallback, semaphore, resumable timeouts, checkpoint pruning, streaming retries and fallback, settings (16 tests). |
 | `.gitignore` (repo root) | Changed | Ignores the SQLite side files (`-wal`, `-shm`, `-journal`) of the local checkpoint database; `*.sqlite3` was already ignored. |
 
 ## Pseudocode
@@ -132,12 +138,12 @@ FUNCTION dispatch(message, user_context):
 ## Setup
 
 * Packages added (versions the tests ran with):
-  * `langgraph>=0.6,<2` — was unpinned; tested on 1.2.21
-  * `langgraph-checkpoint-sqlite` — 3.1.3
+  * `langgraph>=0.6,<2` — was unpinned; tested on 1.3.3 (1.2.25 on Python 3.10)
+  * `langgraph-checkpoint-sqlite` — 3.2.0
   * `aiosqlite` — 0.22.1
 * Python: 3.10 through 3.13. The `langfuse>=3.11` pin already on `staging` needs 3.10 or later.
-* Environment variables (all optional): `WORKFLOW_FALLBACK_PROVIDERS`, `<AGENT>_FALLBACK_PROVIDERS` (for example `ZOE_FALLBACK_PROVIDERS`), `WORKFLOW_LLM_VALIDATION`, `WORKFLOW_CHECKPOINTER`, `WORKFLOW_CHECKPOINT_PATH`, `WORKFLOW_KEEP_COMPLETED_CHECKPOINTS`
-* Config flags: `WORKFLOW_CHECKPOINTER=sqlite`, `WORKFLOW_LLM_VALIDATION=true`, `WORKFLOW_KEEP_COMPLETED_CHECKPOINTS=false`; no fallback models unless configured
+* Settings (all optional, fields of `config.settings.Settings`, listed in `docs/release/environment-contract.json`): `WORKFLOW_FALLBACK_PROVIDERS`, `ZOE_FALLBACK_PROVIDERS`, `WORKFLOW_LLM_VALIDATION`, `WORKFLOW_CHECKPOINTER`, `WORKFLOW_CHECKPOINT_PATH`, `WORKFLOW_KEEP_COMPLETED_CHECKPOINTS`, `WORKFLOW_CHECKPOINT_MAX_AGE_HOURS`. The workflow also reads the existing `CONFIDENCE_THRESHOLD`, `MAX_VALIDATION_ATTEMPTS`, `MAX_CONCURRENT_PROVIDER_CALLS`, `PROVIDER_RETRY_*` and provider API keys.
+* Config flags: `WORKFLOW_CHECKPOINTER=sqlite`, `WORKFLOW_LLM_VALIDATION=true`, `WORKFLOW_KEEP_COMPLETED_CHECKPOINTS=false`, `WORKFLOW_CHECKPOINT_MAX_AGE_HOURS=24`; no fallback models unless configured
 * Migrations or seed data: None. The SQLite checkpoint file is created on first run at `backend/data/workflow_checkpoints.sqlite3` and is git-ignored.
 
 ## How to run
@@ -146,7 +152,7 @@ FUNCTION dispatch(message, user_context):
 cd backend
 pip install -r requirements.txt
 python main.py
-pytest tests/test_workflow_graph.py tests/test_workflow_checkpoint.py tests/test_workflow_failures.py tests/test_agent_router.py tests/test_workflow_diagrams.py tests/test_workflow_observability.py -v
+pytest tests/test_workflow_graph.py tests/test_workflow_checkpoint.py tests/test_workflow_failures.py tests/test_agent_router.py tests/test_workflow_diagrams.py tests/test_workflow_observability.py tests/test_workflow_shared_setup.py -v
 ```
 
 No API key is needed for the tests or for the demo:
@@ -154,7 +160,7 @@ No API key is needed for the tests or for the demo:
 ```bash
 python scripts/demo_workflow.py            # seven scenarios: retry, fallback, escalate, policy block, resume, ...
 python scripts/export_workflow_diagrams.py # regenerate docs/workflows/brain_workflow.md and profiles.md
-pytest tests                               # whole backend suite: 109 tests
+pytest tests                               # whole backend suite: 243 tests
 ```
 
 ## Acceptance criteria mapping
@@ -167,29 +173,27 @@ pytest tests                               # whole backend suite: 109 tests
 | Implement failure handling transitions (retry / fallback / escalation) | `workflow_engine.py` (`_call_provider_node`, `_fallback_provider_node`, `_check_safety_node`, `_escalate_node`), `workflow_errors.py` | `test_workflow_failures.py`, one test per row of the failure table in `docs/workflows/README.md` (29 tests); demo scenarios 2 to 6 | Done |
 | Document workflow diagrams for release traceability | `scripts/export_workflow_diagrams.py`, `docs/workflows/`, `WORKFLOW_VERSION` in response metadata | `test_workflow_diagrams.py`: `test_committed_workflow_docs_match_the_code`, `test_diagram_shows_every_node_and_failure_route` | Done |
 | Zoe, Bard, and FAQ agents execute on the standard workflow | Zoe: `plugins/zoe_agent.py` through `CortexFlow` | Zoe and `POST /api/brain`: `test_workflow_observability.py::test_generic_brain_endpoint_runs_on_the_standard_workflow` | Partial. Zoe: done. FAQ and Bard are not Brain agents yet |
-| Works with stories already on `staging` (Epic 4, US 6.1) | `workflow_engine.py` (stage timing, cost, spans) | `test_workflow_observability.py` (9 tests); `tests/test_release_6_1.py` and `tests/test_guardrails.py` still pass | Done |
+| Works with stories already on `staging` (Epic 4, US 5.1/5.2, US 6.1) | `workflow_engine.py` (stage timing, cost, spans; semaphore, lifecycle, tools, streaming, output check), `config/settings.py` | `test_workflow_observability.py`, `test_workflow_shared_setup.py`; #92's `test_streaming.py`, `test_concurrency.py`, `test_lifecycle.py`, `test_resilience.py` and `tests/release` still pass | Done |
 
-Test totals on this branch: 69 tests for this story, 109 in the whole backend suite, all passing on Python 3.10, 3.11, 3.12 and 3.13.
+Test totals on this branch: 85 tests for this story, 243 in the whole backend suite, plus 17 in `tests/release`. All pass on Python 3.11, 3.12 and 3.13. On 3.10 one #92 test (`test_resilience.py::test_run_tool_with_retry_returns_failure_result_on_timeout_exhausted`) fails, on `staging` as well; every other test passes.
 
 ## Dependencies and conflicts
 
 * Depends on:
   * US 2.1 / 2.2 (guardrails): `check_safety` calls `PolicyValidator` and uses the messages in `fallback_handler.py`. Already on `staging`.
   * US 4.1 / 4.2 (observability): merged into this branch from `staging`; the engine keeps its latency, cost and tracing behaviour.
+  * US 5.1 / 5.2 (#92): merged into this branch from `staging` and ported into this graph (see below).
 * Blocks: US 1.2 (same epic), and bringing the FAQ bot and Bard into the Brain, which should use the profiles and router from this story.
-* Shared files also edited by other stories:
-  * `backend/brain/cortex/workflow_engine.py`, `backend/brain/cortex/cortex.py`, `backend/.env.example` — US 4.1 / 4.2 (on `staging`, already resolved here) and US 5.1 / 5.2 (not on `staging` yet)
-  * `backend/brain/specs/__init__.py`, `backend/brain/specs/agent_specs.py`, `backend/brain/specs/workflow_specs.py`, `backend/plugins/zoe_agent.py`, `backend/requirements.txt` — US 5.1 / 5.2
-  * `.gitignore` — US 6.2
-* Conflict with US 5.1 / 5.2: a trial merge of this branch with the `Shivansh` branch conflicts in `workflow_engine.py`, `cortex.py`, `main.py` and `.env.example`. The `Shivansh` branch conflicts with `staging` in the same four files on its own, so this story adds no new conflicting file.
-* Overlap with US 5.2 to agree on: US 5.2 retries provider calls and adds a circuit breaker at the provider boundary (`brain/resilience/`). This story also retries transient provider errors, inside `call_provider`. With both merged, one failing call would be retried by both layers. Proposal: US 5.2 owns retries and the circuit breaker at the provider boundary; this workflow sets `provider_retry_attempts=1` and keeps what happens after those retries are spent (fallback model, escalation, time budget) plus the quality retry loop. An open circuit is treated as "go to the fallback model".
-* Suggested merge order: after US 4.x and US 6.1 (done). For US 5.1 / 5.2, either order works, but the second story to merge must port its engine changes onto the first. If US 5.1 / 5.2 merges first, I will port its engine changes into this graph, the same way Epic 4 was ported.
+* Shared files also edited by other stories: `workflow_engine.py`, `cortex.py`, `config/settings.py`, `.env.example` (US 4.x and US 5.1/5.2, both resolved here); `.gitignore` (US 6.2).
+* How #92 was ported: `workflow_engine.py` keeps this story's graph, with #92's changes moved into its nodes (semaphore and `managed_provider` around every provider call, `managed_data_source`, `create_tool` with `run_tool_with_retry`, `PolicyValidator.validate_result` on the final answer, `stream_execution`). `cortex.py` keeps `resume_execution`, `dispatch_agent_message` and `get_execution` next to #92's changes.
+* Retries: `ResilientProvider` keeps its circuit breaker, but its retry is set to one attempt when the workflow calls it, so the workflow is the one place provider calls are retried (`PROVIDER_RETRY_*` settings apply there). An open circuit goes straight to the fallback model.
+* Merge order: this PR first, then #90 (Epic 3 retrieval) rebases on it.
 
 ## Known limitations
 
 * Bard is not in the codebase as a Brain agent, and the FAQ bot runs as its own app (`faq-bot-rag/`) outside the Brain. Both get a profile entry and a router registration once they are Brain plugins. No agent is registered with the router at startup yet.
-* Tool execution in the Brain is still a placeholder (unchanged by this story); the parallel branch is ready for real tools.
-* The free OpenRouter fallback (`openrouter/free` when `OPENROUTER_API_KEY` is set) only switches on once the OpenRouter provider from US 5.x is merged. Until then, set `WORKFLOW_FALLBACK_PROVIDERS` to use a fallback model.
+* Streaming (`stream_execution`) has no quality retry loop and no checkpoint; it retries transient errors and tries fallback models, then checks the whole reply before sending it.
+* Per-agent fallback settings exist for Zoe only (`ZOE_FALLBACK_PROVIDERS`); another agent needs a field in `config/settings.py`.
 * The LLM judge's token cost is recorded on its Langfuse span but is not included in `actual_cost_usd`, the same as before this story.
 * On resume, `latency_ms.total` counts from the original start time, so it includes the time the run was down.
 * Checkpoints are stored in a local SQLite file, which suits one backend instance. Several instances would need a shared store (for example Postgres).

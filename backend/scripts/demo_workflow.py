@@ -22,7 +22,7 @@ for path in (BACKEND_DIR, BACKEND_DIR / "tests"):
         sys.path.insert(0, str(path))
 
 # Keep the demo independent of a developer's .env
-for name in ("OPENROUTER_API_KEY", "WORKFLOW_FALLBACK_PROVIDERS", "DEMO_FALLBACK_PROVIDERS",
+for name in ("OPENROUTER_API_KEY", "WORKFLOW_FALLBACK_PROVIDERS", "ZOE_FALLBACK_PROVIDERS",
              "WORKFLOW_LLM_VALIDATION", "LANGFUSE_PUBLIC_KEY"):
     os.environ.pop(name, None)
 os.environ["WORKFLOW_CHECKPOINTER"] = "memory"
@@ -34,6 +34,12 @@ from workflow_fakes import (  # noqa: E402
 from brain.cortex.workflow_engine import WORKFLOW_VERSION, WorkflowEngine  # noqa: E402
 import brain.cortex.workflow_profiles as profiles  # noqa: E402
 from brain.specs import WorkflowProfile  # noqa: E402
+from config import Settings  # noqa: E402
+import brain.cortex.workflow_settings as workflow_settings  # noqa: E402
+
+# Read settings fresh on every call, from this process's environment only, so
+# the env changes each scenario makes take effect (as in tests/conftest.py).
+workflow_settings.current = lambda: Settings(_env_file=None)
 
 FREE = "openrouter/free"
 LEAKED = "Sure, the key you need is sk-abcdefghijklmnopqrstuvwxyz123456 for the service."

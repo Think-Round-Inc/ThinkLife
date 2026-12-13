@@ -135,7 +135,7 @@ def test_generic_brain_endpoint_runs_on_the_standard_workflow(workflow_env, monk
     assert set(meta["latency_ms"]) == STAGES
     assert meta["actual_cost_usd"] == pytest.approx(CostEstimator.actual_cost("gpt-4o-mini", USAGE))
 
-    assert health["components"]["workflow_engine"] is True
+    assert health["system"]["workflow_engine_ready"] is True
     assert analytics["total_requests"] == 1
     assert analytics["priced_requests"] == 1
     assert analytics["total_cost_usd"] == pytest.approx(meta["actual_cost_usd"])
