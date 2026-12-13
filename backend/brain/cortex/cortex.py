@@ -2,15 +2,18 @@
 Cortex - Generalized AI orchestration system
 """
 
+import asyncio
 import logging
 import time
+import uuid
 from datetime import datetime
-from typing import Dict, Any, Optional, Union
+from typing import Dict, Any, AsyncGenerator, Optional, Union
 from dotenv import load_dotenv
 
 from ..specs import (
-    BrainRequest, BrainConfig, BrainAnalytics, WorkflowExecution, 
-    AgentExecutionSpec, ExecutionPlan, IAgent
+    BrainRequest, BrainConfig, BrainAnalytics, WorkflowExecution,
+    AgentExecutionSpec, ExecutionPlan, IAgent,
+    ProviderSpec, ProcessingSpec, ApplicationType, UserContext
 )
 from .workflow_engine import WorkflowEngine, get_workflow_engine
 from .reasoning_engine import ReasoningEngine, get_reasoning_engine
@@ -18,8 +21,9 @@ from ..data_sources import get_data_source_registry
 from ..tools import get_tool_registry
 from ..providers import get_provider_registry
 from ..guardrails import SecurityManager
+from background import get_background_queue
 from evaluation import (
-    get_evaluation_manager, CostEstimator, LatencyEstimator,
+    get_evaluation_manager, CostEstimator, LatencyEstimator, get_latency_statistics,
     initialize_langfuse_client, is_langfuse_enabled, LANGFUSE_AVAILABLE
 )
 
@@ -86,6 +90,12 @@ class CortexFlow:
         self.analytics = BrainAnalytics()
         self.start_time = datetime.now()
         self.active_executions: Dict[str, WorkflowExecution] = {}
+
+        # Task 7.2 (Epic 5 / Story 5.1): CortexFlow is a singleton, so
+        # `analytics` and `active_executions` are shared across every
+        # concurrent request.
+        self._analytics_lock = asyncio.Lock()
+        self._executions_lock = asyncio.Lock()
         
         logger.info("Cortex instance created")
 
@@ -128,6 +138,146 @@ class CortexFlow:
         request: BrainRequest
     ) -> Dict[str, Any]:
         """
+        Process agent request with agent specs and LLM request.
+
+        """
+        execution_id = request.id
+        start_time = time.time()
+        await self._record_request_start(execution_id)
+        result: Optional[Dict[str, Any]] = None
+
+        try:
+            result = await self._process_agent_request_inner(agent_specs, request, start_time)
+            return result
+        finally:
+            duration = time.time() - start_time
+            success = bool(result.get("success", True)) if result is not None else False
+            provider_type = agent_specs.provider.provider_type if agent_specs.provider else None
+            application = getattr(request.application, "value", request.application)
+            await self._record_request_end(execution_id)
+            await self._record_analytics(
+                success=success,
+                duration=duration,
+                provider_type=provider_type,
+                application=str(application) if application else None,
+                cost=((result or {}).get("metadata") or {}).get("actual_cost_usd"),
+            )
+
+    async def _record_request_start(self, execution_id: str) -> None:
+        """Track a request as in-flight."""
+        async with self._executions_lock:
+            self.active_executions[execution_id] = time.time()
+
+    async def _record_request_end(self, execution_id: str) -> None:
+        """Stop tracking a request as in-flight."""
+        async with self._executions_lock:
+            self.active_executions.pop(execution_id, None)
+
+    async def _record_analytics(
+        self,
+        *,
+        success: bool,
+        duration: float,
+        provider_type: Optional[str] = None,
+        application: Optional[str] = None,
+        cost: Optional[float] = None,
+    ) -> None:
+        """
+        Update `self.analytics`
+        """
+        async with self._analytics_lock:
+            a = self.analytics
+            prev_total = a.total_requests
+            a.total_requests += 1
+
+            # Running average response time.
+            a.average_response_time = (
+                duration if prev_total == 0
+                else ((a.average_response_time * prev_total) + duration) / a.total_requests
+            )
+
+            prev_successes = round(a.success_rate * prev_total)
+            new_successes = prev_successes + (1 if success else 0)
+            a.success_rate = new_successes / a.total_requests
+            a.error_rate = 1.0 - a.success_rate
+
+            if provider_type:
+                a.provider_usage[provider_type] = a.provider_usage.get(provider_type, 0) + 1
+            if application:
+                a.application_usage[application] = a.application_usage.get(application, 0) + 1
+            if cost is not None:
+                a.total_cost_usd += cost
+                a.priced_requests += 1
+                a.average_cost_usd = a.total_cost_usd / a.priced_requests
+
+    async def process_agent_request_streaming(
+        self,
+        agent_specs: AgentExecutionSpec,
+        request: BrainRequest,
+    ) -> AsyncGenerator[str, None]:
+        """
+        Streaming counterpart to `process_agent_request`.
+        """
+        execution_id = request.id
+        start_time = time.time()
+        await self._record_request_start(execution_id)
+        success = False
+
+        try:
+            await self._ensure_initialized()
+
+            if agent_specs.provider:
+                is_valid, errors, _ = self.provider_registry.check_provider_and_model(
+                    agent_specs.provider.provider_type,
+                    agent_specs.provider.model
+                )
+                if not is_valid:
+                    raise ValueError(f"Provider validation failed: {', '.join(errors)}")
+
+            for tool in agent_specs.tools:
+                if tool.enabled and not self.tool_registry.check_tool_available(tool.name):
+                    raise ValueError(f"Tool '{tool.name}' not available")
+
+            for ds in agent_specs.data_sources:
+                if ds.enabled and str(ds.source_type) == "vector_db":
+                    if not self.data_source_registry.check_data_source_available("vector_db"):
+                        raise ValueError("Data source 'vector_db' not available")
+
+            from dataclasses import asdict
+            ctx_dict = asdict(request.user_context) if hasattr(request.user_context, '__dataclass_fields__') else dict(request.user_context)
+            token = ctx_dict.get("token") or (request.metadata.dict().get("token") if request.metadata else None)
+
+            auth_result = await self.security_manager.validate_user(ctx_dict, token=token)
+            if not auth_result["valid"]:
+                raise PermissionError(f"Authentication failed: {auth_result.get('error')}")
+
+            if not self.security_manager.check_rate_limit(request.user_context.user_id, ctx_dict):
+                raise PermissionError("Rate limit exceeded")
+
+            async for chunk in self.workflow_engine.stream_execution(agent_specs, request):
+                yield chunk
+
+            success = True
+
+        finally:
+            duration = time.time() - start_time
+            provider_type = agent_specs.provider.provider_type if agent_specs.provider else None
+            application = getattr(request.application, "value", request.application)
+            await self._record_request_end(execution_id)
+            await self._record_analytics(
+                success=success,
+                duration=duration,
+                provider_type=provider_type,
+                application=str(application) if application else None,
+            )
+
+    async def _process_agent_request_inner(
+        self,
+        agent_specs: AgentExecutionSpec,
+        request: BrainRequest,
+        start_time: float,
+    ) -> Dict[str, Any]:
+        """
         Process agent request with agent specs and LLM request
         
         Flow:
@@ -139,18 +289,14 @@ class CortexFlow:
         6. Return response from workflow engine
         """
         start_time = time.time()
-        
-        # Initialize Langfuse if needed
-        if agent_specs.processing and agent_specs.processing.eval:
-            if LANGFUSE_AVAILABLE:
-                if not is_langfuse_enabled():
-                    if initialize_langfuse_client():
-                        logger.info("Langfuse tracing enabled")
-                    else:
-                        logger.warning("Langfuse initialization failed")
-            else:
-                logger.warning("Evaluation enabled but Langfuse not installed")
-        
+
+        # Langfuse is initialized once at app startup (see main.py lifespan).
+        # initialize_langfuse_client() is idempotent after the first call, so this
+        # is just a defensive fallback for callers that construct CortexFlow outside
+        # the FastAPI lifespan (e.g. scripts, tests).
+        if LANGFUSE_AVAILABLE:
+            initialize_langfuse_client()
+
         try:
             await self._ensure_initialized()
             
@@ -178,7 +324,7 @@ class CortexFlow:
             ctx_dict = asdict(request.user_context) if hasattr(request.user_context, '__dataclass_fields__') else dict(request.user_context)
             token = ctx_dict.get("token") or (request.metadata.dict().get("token") if request.metadata else None)
             
-            auth_result = self.security_manager.validate_user(ctx_dict, token=token)
+            auth_result = await self.security_manager.validate_user(ctx_dict, token=token)
             if not auth_result["valid"]:
                 return self._create_error_response(f"Authentication failed: {auth_result.get('error')}", start_time)
             
@@ -216,12 +362,30 @@ class CortexFlow:
                 )
                 result = await self.execute_agent_request(plan, request)
             
-            result["processing_time"] = time.time() - start_time
+            end_time = time.time()
+            result["processing_time"] = end_time - start_time
+            await get_background_queue().enqueue(
+                self._record_latency_evaluation, start_time, end_time, request, name="latency_evaluation"
+            )
             return result
-            
+
         except Exception as e:
             logger.exception("Error processing agent request")
             return self._create_error_response(f"Internal error: {str(e)}", start_time)
+
+    async def _record_latency_evaluation(self, start_time: float, end_time: float, request: BrainRequest) -> None:
+        """Feed real request latency into the existing LatencyEvaluator so its rolling
+        p50/p95-style stats (exposed via get_analytics()/GET /api/brain/analytics)
+        reflect production traffic instead of staying empty forever."""
+        try:
+            eval_manager = get_evaluation_manager()
+            context = {
+                "user_id": getattr(request.user_context, "user_id", None),
+                "session_id": getattr(request.user_context, "session_id", None),
+            }
+            await eval_manager.latency_evaluator.evaluate(start_time, end_time, context)
+        except Exception as e:
+            logger.debug(f"Latency evaluation recording failed (non-fatal): {e}")
 
     def _create_error_response(self, message: str, start_time: float) -> Dict[str, Any]:
         """Helper to create consistent error responses"""
@@ -464,6 +628,129 @@ class CortexFlow:
     ) -> Dict[str, Any]:
         return await self.execute_plan(plan, request, None)
     
+    async def process_request(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Generic entry point for the raw-dict app API (POST /api/brain and its
+        per-application aliases in main.py). Builds a default direct-execution
+        spec from the configured provider and delegates to process_agent_request.
+
+        Agent plugins (e.g. Zoe) should call process_agent_request directly with
+        their own AgentExecutionSpec instead of going through this method.
+        """
+        await self._ensure_initialized()
+
+        user_context_data = data.get("user_context") or {}
+        user_id = str(user_context_data.get("user_id") or data.get("user_id") or "anonymous")
+        session_id = str(data.get("id") or user_context_data.get("session_id") or uuid.uuid4())
+
+        try:
+            application = ApplicationType(data.get("application", "general"))
+        except ValueError:
+            application = ApplicationType.GENERAL
+
+        request = BrainRequest(
+            id=session_id,
+            application=application,
+            message=data.get("message", ""),
+            user_context=UserContext(
+                user_id=user_id,
+                session_id=session_id,
+                is_authenticated=bool(user_context_data.get("is_authenticated", False)),
+            ),
+        )
+
+        default_provider_config = (self.config.providers or {}).get("openai", {})
+        agent_specs = AgentExecutionSpec(
+            provider=ProviderSpec(
+                provider_type="openai",
+                model=default_provider_config.get("model"),
+                temperature=default_provider_config.get("temperature", 0.7),
+                max_tokens=default_provider_config.get("max_tokens", 2000),
+            ),
+            processing=ProcessingSpec(execution_strategy="direct"),
+        )
+
+        result = await self.process_agent_request(agent_specs, request)
+
+        return {
+            "success": result.get("success", False),
+            "message": result.get("content"),
+            "data": {
+                "execution_id": result.get("execution_id"),
+                "confidence": result.get("confidence"),
+            },
+            "error": (result.get("metadata") or {}).get("error"),
+            "metadata": result.get("metadata"),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+    async def get_health_status(self) -> Dict[str, Any]:
+        """
+        Aggregate health of the Brain and its dependencies.
+
+        Returns a dict matching the `HealthStatus` shape already defined in
+        `brain/specs/core_specs.py` (overall/providers/system/timestamp).
+
+        This is the fix (Epic 5 / Story 5.1, "health check endpoints".
+        """
+        from ..providers.provider_registry import PROVIDER_CONFIGS
+        from ..resilience import all_circuit_breaker_status
+
+        circuit_breaker_status = all_circuit_breaker_status()
+
+        provider_health: Dict[str, Dict[str, Any]] = {}
+        for provider_type in PROVIDER_CONFIGS:
+            is_valid, errors, _ = self.provider_registry.check_provider_and_model(provider_type)
+            entry = {"available": is_valid, "errors": errors}
+            # Circuit breakers are created lazily (brain/resilience/circuit_breaker.py)
+            # on first real generate_response() call, so a provider that's
+            # never been called yet simply won't have an entry here.
+            if provider_type in circuit_breaker_status:
+                entry["circuit_breaker"] = circuit_breaker_status[provider_type]
+            provider_health[provider_type] = entry
+
+        workflow_ready = bool(self.workflow_engine and getattr(self.workflow_engine, "_initialized", False))
+        system = {
+            "initialized": self._initialized,
+            "workflow_engine_ready": workflow_ready,
+            "reasoning_engine_ready": self.reasoning_engine is not None,
+            "langfuse_tracing_active": is_langfuse_enabled(),
+            "active_executions": len(self.active_executions),
+            "uptime_seconds": (datetime.now() - self.start_time).total_seconds(),
+        }
+
+        any_provider_available = any(p["available"] for p in provider_health.values())
+        any_circuit_open = any(cb.get("state") == "open" for cb in circuit_breaker_status.values())
+
+        if self._initialized and any_provider_available and not any_circuit_open:
+            overall = "healthy"
+        elif self._initialized and (any_provider_available or any_circuit_open):
+            overall = "degraded"  # Brain is up, but either no provider is usable or a circuit is open
+        else:
+            overall = "unhealthy"
+
+        return {
+            "overall": overall,
+            "providers": provider_health,
+            "system": system,
+            "timestamp": datetime.now().isoformat(),
+        }
+
+    async def get_analytics(self) -> Dict[str, Any]:
+        """
+        Brain-level analytics: request volume/success/latency counters (updated in
+        _record_analytics on each process_agent_request completion) plus the
+        LatencyEvaluator's rolling p50/p95-style stats. Cost and quality rollups
+        live in Langfuse's own dashboards (see backend/docs/LANGFUSE_SETUP.md) --
+        there's no local cost aggregator yet, so this endpoint doesn't fabricate one.
+        """
+        from dataclasses import asdict
+
+        analytics = asdict(self.analytics)
+        analytics["uptime_seconds"] = (datetime.now() - self.start_time).total_seconds()
+        analytics["latency_statistics"] = get_latency_statistics()
+        return analytics
+
     async def shutdown(self):
         logger.info("Shutting down CortexFlow...")
         try:
