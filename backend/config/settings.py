@@ -90,10 +90,18 @@ class Settings(BaseSettings):
     max_empathy_examples: int = 500
     batch_index_size: int = 25
 
+    # --- Hallucination observation storage ---
+    hallucination_log_path: str = str(
+        _BACKEND_DIR / "logs" / "hallucination_observations.jsonl"
+    )
+    hallucination_log_max_bytes: int = 5 * 1024 * 1024
+    hallucination_log_backup_count: int = 3
+
     # --- Keycloak / Auth -----------------------------------------------------
     keycloak_url: str = "http://localhost:8080"
     keycloak_realm: str = "thinklife"
     keycloak_client_id: str = "thinklife-frontend"
+    keycloak_audience: str = "thinklife-backend"
 
     # --- CORS -----------------------------------------------------
     cors_allow_origins: List[str] = [

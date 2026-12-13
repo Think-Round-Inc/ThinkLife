@@ -18,6 +18,9 @@ Usage:
     )
 """
 
+from brain.guardrails.output_moderation import moderate_output
+from brain.guardrails.public_metadata import sanitize_public_metadata
+import asyncio
 import logging
 import uuid
 from typing import Any, AsyncGenerator, Dict, Optional
@@ -74,114 +77,11 @@ class ZoeService:
             )
 
     def _safe_public_metadata(self, agent_metadata):
-        """Preserve approved public metadata without exposing raw internals."""
-        import math
-        from datetime import datetime
-
-        safe_metadata = {"agent": "zoe"}
-
-        if not isinstance(agent_metadata, dict):
-            return safe_metadata
-
-        def safe_number(value):
-            try:
-                return (
-                    isinstance(value, (int, float))
-                    and not isinstance(value, bool)
-                    and math.isfinite(value)
-                )
-            except (ValueError, OverflowError):
-                return False
-
-        for key in (
-            "confidence_score",
-            "duration_seconds",
-            "estimated_cost",
-            "estimated_latency",
-            "validation_attempts",
-            "actual_cost_usd",
-        ):
-            value = agent_metadata.get(key)
-            if safe_number(value):
-                safe_metadata[key] = value
-
-        if (
-            "actual_cost_usd" in agent_metadata
-            and agent_metadata["actual_cost_usd"] is None
-        ):
-            safe_metadata["actual_cost_usd"] = None
-
-        latency = agent_metadata.get("latency_ms")
-        if isinstance(latency, dict):
-            safe_metadata["latency_ms"] = {
-                key: value
-                for key, value in latency.items()
-                if isinstance(key, str)
-                and key.isidentifier()
-                and len(key) <= 80
-                and safe_number(value)
-            }
-
-        plan = agent_metadata.get("execution_plan")
-        if isinstance(plan, dict):
-            safe_plan = {}
-
-            if isinstance(plan.get("reasoning_applied"), bool):
-                safe_plan["reasoning_applied"] = plan["reasoning_applied"]
-
-            for key in (
-                "confidence",
-                "estimated_cost",
-                "estimated_latency",
-            ):
-                if safe_number(plan.get(key)):
-                    safe_plan[key] = plan[key]
-
-            planned_at = plan.get("planned_at")
-            if isinstance(planned_at, str):
-                try:
-                    datetime.fromisoformat(planned_at)
-                    safe_plan["planned_at"] = planned_at
-                except ValueError:
-                    pass
-
-            safe_metadata["execution_plan"] = safe_plan
-
-        guardrails = agent_metadata.get("guardrails")
-        if isinstance(guardrails, dict):
-            safe_guardrails = {}
-
-            for key in ("is_safe", "fallback_used"):
-                if isinstance(guardrails.get(key), bool):
-                    safe_guardrails[key] = guardrails[key]
-
-            failed = guardrails.get("failed_policies")
-            if isinstance(failed, list):
-                safe_guardrails["failed_policies"] = [
-                    name for name in failed
-                    if isinstance(name, str)
-                    and name.isidentifier()
-                    and len(name) <= 100
-                ]
-
-            if guardrails.get("schema_errors"):
-                safe_guardrails["schema_errors"] = [
-                    "Response schema validation failed"
-                ]
-
-            safe_metadata["guardrails"] = safe_guardrails
-
-        if isinstance(agent_metadata.get("errors"), list):
-            safe_metadata["errors"] = [
-                "Workflow processing issue"
-                for _ in agent_metadata["errors"]
-            ]
-
-        moderation = agent_metadata.get("output_moderation")
-        if moderation in ("passed", "blocked"):
-            safe_metadata["output_moderation"] = moderation
-
-        return safe_metadata
+        """Preserve the Zoe public metadata contract."""
+        return {
+            "agent": "zoe",
+            **sanitize_public_metadata(agent_metadata),
+        }
 
     @staticmethod
     def _combined_moderation_status(agent_metadata, output_blocked):
@@ -210,51 +110,20 @@ class ZoeService:
         context: Optional[Dict[str, Any]] = None
     ) -> tuple[str, bool]:
         """Protect responses generated at the Zoe service boundary."""
-
-        safe_replacement = (
-            "I'm unable to respond safely right now. "
-            "Please try again later."
+        return moderate_output(
+            response_text,
+            validator_factory=(
+                lambda: self.policy_validator
+            ),
+            security_manager_factory=(
+                lambda: self.zoe_agent.cortex.security_manager
+            ),
+            logger=logger,
+            failure_message=(
+                "Final response moderation failed"
+            ),
+            context=context,
         )
-
-        try:
-            report = self.policy_validator.validate(
-                response_text,
-                context
-            )
-
-            candidate = report.final_output
-            output_blocked = (
-                not report.is_safe or report.fallback_used
-            )
-
-            if not isinstance(candidate, str) or not candidate.strip():
-                raise ValueError("Invalid moderated response")
-
-            security_manager = self.zoe_agent.cortex.security_manager
-
-            redaction_result = security_manager.redact_sensitive_data(
-                candidate,
-                is_output=True
-            )
-
-            safe_response = redaction_result["content"]
-
-            if not isinstance(safe_response, str) or not safe_response.strip():
-                raise ValueError("Invalid redacted response")
-
-            final_report = self.policy_validator.validate(
-                safe_response,
-                context
-            )
-
-            if not final_report.is_safe or final_report.fallback_used:
-                return safe_replacement, True
-
-            return safe_response, output_blocked
-
-        except Exception:
-            logger.warning("Final response moderation failed")
-            return safe_replacement, True
 
     def _sanitize_history_message(self, message: str) -> str:
         """Protect user messages before conversation history storage."""
@@ -355,9 +224,10 @@ class ZoeService:
         # capture_input is disabled on @observe above (its default would trace every
         # kwarg, including the full user_context dict) -- set explicitly to just the
         # user's message, which is what a reviewer actually needs at a glance.
-        update_current_span(
-            input=self._sanitize_history_message(message)
+        protected_message = await asyncio.to_thread(
+            self._sanitize_history_message, message
         )
+        update_current_span(input=protected_message)
 
         with safe_propagate_attributes(
             user_id=str(user_id)[:200],
@@ -365,7 +235,14 @@ class ZoeService:
             tags=["agent:zoe", f"app:{application}"],
             trace_name="zoe.chat",
         ):
-            return await self._process_message_traced(message, user_id, session_id, user_context, application)
+            return await self._process_message_traced(
+                message,
+                user_id,
+                session_id,
+                user_context,
+                application,
+                protected_message=protected_message,
+            )
 
     async def _process_message_traced(
         self,
@@ -374,8 +251,14 @@ class ZoeService:
         session_id: str,
         user_context: Dict[str, Any],
         application: str,
+        *,
+        protected_message: Optional[str] = None,
     ) -> Dict[str, Any]:
         try:
+            if protected_message is None:
+                protected_message = await asyncio.to_thread(
+                    self._sanitize_history_message, message
+                )
             # 1. Create BrainRequest using ZoeCore helper
             request_data = self.zoe_core.create_brain_request(
                 message=message,
@@ -389,9 +272,9 @@ class ZoeService:
             redirect_info = request_data.get("redirect_info")
             if redirect_info and redirect_info.get("should_redirect"):
                 redirect_response, output_blocked = (
-                    self._moderate_final_response(
+                    (await asyncio.to_thread(self._moderate_final_response,
                         redirect_info["response"]
-                    )
+                    ))
                 )
                 moderation_status = (
                     "blocked" if output_blocked else "passed"
@@ -400,7 +283,7 @@ class ZoeService:
                 self.zoe_core.conversation_manager.add_message(
                     session_id=request_data["session_id"],
                     role="user",
-                    content=self._sanitize_history_message(message)
+                    content=protected_message
                 )
                 self.zoe_core.conversation_manager.add_message(
                     session_id=request_data["session_id"],
@@ -417,7 +300,7 @@ class ZoeService:
                     output=redirect_response,
                     metadata={"redirected": True, "low_confidence": False, "ace_score": user_context.get("ace_score")},
                 )
-                self._record_hallucination_observation(
+                await asyncio.to_thread(self._record_hallucination_observation,
                     reason="not_applicable"
                 )
                 return {
@@ -452,7 +335,7 @@ class ZoeService:
             self.zoe_core.conversation_manager.add_message(
                 session_id=request_data["session_id"],
                 role="user",
-                content=self._sanitize_history_message(message),
+                content=protected_message,
                 metadata={"application": application}
             )
             
@@ -470,15 +353,15 @@ class ZoeService:
                 
                 # Use Zoe's empathetic fallback for low confidence
                 zoe_fallback, output_blocked = (
-                    self._moderate_final_response(
+                    (await asyncio.to_thread(self._moderate_final_response,
                         self._get_low_confidence_response(message, confidence)
-                    )
+                    ))
                 )
                 moderation_status = self._combined_moderation_status(
                     agent_response.metadata, output_blocked
                 )
                 safe_original_response, _ = (
-                    self._moderate_final_response(agent_response.content)
+                    (await asyncio.to_thread(self._moderate_final_response,agent_response.content))
                 )
                 
                 # Add to conversation history
@@ -505,7 +388,7 @@ class ZoeService:
                     },
                 )
                 score_current_trace(name="latency_seconds", value=agent_response.processing_time, data_type="NUMERIC")
-                self._record_hallucination_observation(
+                await asyncio.to_thread(self._record_hallucination_observation,
                     reason="insufficient_evidence"
                 )
                 return {
@@ -526,9 +409,9 @@ class ZoeService:
             # 7. Format response for frontend (high confidence)
             if agent_response.success:
                 final_response, output_blocked = (
-                    self._moderate_final_response(
+                    (await asyncio.to_thread(self._moderate_final_response,
                         agent_response.content
-                    )
+                    ))
                 )
                 moderation_status = self._combined_moderation_status(
                     agent_response.metadata, output_blocked
@@ -555,7 +438,7 @@ class ZoeService:
                     },
                 )
                 score_current_trace(name="latency_seconds", value=agent_response.processing_time, data_type="NUMERIC")
-                self._record_hallucination_observation(
+                await asyncio.to_thread(self._record_hallucination_observation,
                     reason="insufficient_evidence"
                 )
                 return {
@@ -574,9 +457,9 @@ class ZoeService:
             else:
                 # LLM processing failed, use fallback
                 fallback_response, output_blocked = (
-                    self._moderate_final_response(
+                    (await asyncio.to_thread(self._moderate_final_response,
                         self.zoe_core.get_fallback_response()
-                    )
+                    ))
                 )
                 moderation_status = self._combined_moderation_status(
                     agent_response.metadata, output_blocked
@@ -600,7 +483,7 @@ class ZoeService:
                     status_message="Processing failed",
                     metadata={"redirected": False, "low_confidence": False, "llm_failure": True},
                 )
-                self._record_hallucination_observation(
+                await asyncio.to_thread(self._record_hallucination_observation,
                     reason="not_applicable"
                 )
                 return {
@@ -631,7 +514,7 @@ class ZoeService:
                 )
 
             error_response, output_blocked = (
-                self._moderate_final_response(error_candidate)
+                (await asyncio.to_thread(self._moderate_final_response,error_candidate))
             )
 
             moderation_status = (
@@ -648,7 +531,7 @@ class ZoeService:
                 },
             )
 
-            self._record_hallucination_observation(
+            await asyncio.to_thread(self._record_hallucination_observation,
                 reason="not_applicable"
             )
 
@@ -716,9 +599,9 @@ class ZoeService:
         redirect_info = request_data.get("redirect_info")
         if redirect_info and redirect_info.get("should_redirect"):
             redirect_response, output_blocked = (
-                self._moderate_final_response(
+                (await asyncio.to_thread(self._moderate_final_response,
                     redirect_info["response"]
-                )
+                ))
             )
             moderation_status = (
                 "blocked" if output_blocked else "passed"
@@ -726,7 +609,7 @@ class ZoeService:
             self.zoe_core.conversation_manager.add_message(
                 session_id=request_data["session_id"],
                 role="user",
-                content=self._sanitize_history_message(message)
+                content=(await asyncio.to_thread(self._sanitize_history_message,message))
             )
             self.zoe_core.conversation_manager.add_message(
                 session_id=request_data["session_id"], role="assistant",
@@ -741,7 +624,7 @@ class ZoeService:
             # process_message would return in one shot, just streamed as
             # one piece rather than token-by-token (there's nothing to
             # stream from a provider here; no LLM call happens at all).
-            self._record_hallucination_observation(
+            await asyncio.to_thread(self._record_hallucination_observation,
                 reason="not_applicable"
             )
             yield redirect_response
@@ -764,7 +647,7 @@ class ZoeService:
         self.zoe_core.conversation_manager.add_message(
             session_id=request_data["session_id"],
             role="user",
-            content=self._sanitize_history_message(message),
+            content=(await asyncio.to_thread(self._sanitize_history_message,message)),
             metadata={"application": application},
         )
 

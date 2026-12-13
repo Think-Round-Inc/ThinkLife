@@ -412,7 +412,7 @@ These measures reduce credential and sensitive-data exposure but do not constitu
 Additional configuration:
 
 - `backend/config/blocked_terms.txt` — Configurable blocked phrases used by the content filtering layer.
-- `logs/hallucination_observations.jsonl` — Default output path for hallucination observation records.
+- `logs/hallucination_observations.jsonl` — Default backend-relative output path for hallucination observation records, with configurable size-based rotation and backup retention.
 
 ### Migrations or seed data
 
@@ -480,7 +480,7 @@ The FastAPI application starts using Uvicorn at `http://localhost:8000`.
 python -m pytest tests/guardrails_safety_tests/ -v
 ```
 
-**Verification:** All 196 Epic 2 guardrail tests passed as part of the full local backend regression suite.
+**Verification:** The current Epic 2 guardrail and safety suite contains 536 collected tests.
 
 ### 4. Run the full backend regression suite
 
@@ -492,13 +492,13 @@ python -m pytest tests/ -v --tb=short
 
 | Verification | Result |
 | --- | --- |
-| Epic 2 guardrail and safety tests | 196 passed |
+| Epic 2 guardrail and safety tests | 536 collected |
 | Other backend regression tests | 158 passed |
-| Full backend test suite | 354 passed, 3 warnings |
+| Full backend test suite | 694 passed, 3 warnings |
 | Existing guardrails tests | 14 passed |
 | Previously reported CI test failures | All four passed locally |
 
-The full backend suite completed in 59.89 seconds in the local Windows environment. The three warnings were dependency deprecation warnings.
+The latest recorded full backend regression run completed with 694 passing tests and three warnings in the local Windows environment. Subsequent test collection confirmed 694 backend tests, including 536 Epic 2 guardrail and safety tests.
 
 Permanent regression tests under `tests/guardrails_safety_tests/` replace the earlier temporary RBAC and PII verification scripts.
 
@@ -539,7 +539,7 @@ This result covers the configured CI type-checking scope, not comprehensive stat
 | --- | --- | --- | --- |
 | 1. Introduce policy validation before final output | `backend/brain/guardrails/policy_validator.py`, `backend/agents/zoe/zoe_service.py` | Automated safety policy validation tests passed | Done |
 | 2. Add fallback message when policy violation detected | `backend/brain/guardrails/fallback_handler.py`, `backend/agents/zoe/zoe_service.py` | Automated fallback response tests passed | Done |
-| 3. Implement guardrail testing scenarios | `backend/tests/guardrails_safety_tests/` | 196 Epic 2 guardrail tests passed within the full 354-test backend regression suite | Done |
+| 3. Implement guardrail testing scenarios | `backend/tests/guardrails_safety_tests/` | 536 Epic 2 guardrail and safety tests collected; latest full backend regression run passed all 694 tests | Done |
 | 4. Define hallucination observation tracking metric | `backend/brain/guardrails/hallucination_tracker.py`, `backend/agents/zoe/zoe_service.py` | `test_hallucination_tracker.py` — Automated tests passed | Done |
 ## Dependencies and conflicts
 
@@ -552,13 +552,13 @@ This result covers the configured CI type-checking scope, not comprehensive stat
 - **Suggested merge order:** Merge the combined Epic 2 implementation into `staging` after reviewing shared-file conflicts and completing the required integration checks. The designated integrator will handle the merge.
 ## Known limitations
 
-- **Integration testing:** All 354 local backend regression tests passed, including 196 Epic 2 guardrail tests. CI-equivalent type checking passed for 14 source files. GitHub CI verification, shared-environment Keycloak audience configuration, browser-based authentication and full end-to-end validation with configured external providers remain pending.
+- **Integration testing:** The latest recorded local backend regression run passed all 694 tests. Subsequent collection confirmed 694 backend tests, including 536 Epic 2 guardrail and safety tests. CI-equivalent type checking passed for 14 source files. GitHub CI verification, shared-environment Keycloak audience configuration, browser-based authentication and full end-to-end validation with configured external providers remain pending.
 
-- **Hallucination observation tracking:** Zoe currently records observations with the status `unevaluated`. The tracker supports calculating a hallucination rate from observations classified as `flagged` or `unflagged`, but automatic hallucination classification and groundedness scoring are not implemented.
+- **Hallucination observation tracking:** Zoe currently records observations as `unevaluated`, with reasons such as `insufficient_evidence` or `not_applicable`. The tracker calculates the suspected hallucination rate as flagged observations divided by evaluated observations (flagged plus unflagged). Unevaluated observations are excluded, and the rate is `None` when no evaluated observations exist. Automatic hallucination classification and groundedness scoring remain unimplemented; the current Zoe metric is an observation-tracking placeholder, not a measured hallucination rate.
 
-- **Hallucination observation storage:** The default JSONL path is `logs/hallucination_observations.jsonl`, relative to the backend process working directory. The append-only log has no built-in size limit, retention policy or automatic rotation and may grow indefinitely. Production deployments must account for persistent storage, access controls, retention and external log rotation as appropriate.
+- **Hallucination observation storage:** The default JSONL path is `logs/hallucination_observations.jsonl` under the backend directory. Storage is configurable through `hallucination_log_path`, `hallucination_log_max_bytes`, and `hallucination_log_backup_count`. The defaults are 5 MiB per log file and three rotated backups. Size-based rotation and cross-process file locking are implemented. Zoe offloads observation recording using `asyncio.to_thread`, and raw response excerpts are not persisted. Storage failures are reported without intentionally interrupting response processing.
 
-- **RBAC configuration:** Role-based authorization checks are integrated into the workflow engine before tool execution. The current role-to-tool mapping is hardcoded in RBACManager. Moving this mapping into application configuration or settings is a future improvement and is outside the current implementation.
+- **RBAC configuration:** Role-based authorization checks are integrated into the workflow engine before tool execution. The current hardcoded mapping in `RBACManager` grants `thinklife_admin`, `thinklife_staff`, and `thinklife_user` the same permission: `tavily_search`. There is currently no permission differentiation among these three roles. Anonymous users, unrecognized roles, and unauthorized tools remain denied. Configurable and more granular role-to-tool permissions are future improvements.
 
 - **Content filtering configuration:** The blocked-terms configuration contains temporary testing phrases that should be removed before production deployment.
 

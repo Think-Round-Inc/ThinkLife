@@ -3,6 +3,8 @@ Zoe's Plugin - Lightweight connector
 All domain logic (personality, prompts, conversation) stays in agents/zoe/
 """
 
+from brain.guardrails.output_moderation import moderate_output
+import asyncio
 import logging
 import sys
 import os
@@ -38,38 +40,17 @@ class ZoeAgent(IStreamingAgent):
         self, response: str
     ) -> tuple[str, bool]:
         """Validate and redact post-processed assistant output."""
-        safe_fallback = (
-            "I'm unable to respond safely right now. "
-            "Please try again later."
+        return moderate_output(
+            response,
+            validator_factory=PolicyValidator,
+            security_manager_factory=(
+                lambda: self.cortex.security_manager
+            ),
+            logger=logger,
+            failure_message=(
+                "Zoe final response validation failed"
+            ),
         )
-
-        try:
-            validator = PolicyValidator()
-            report = validator.validate(response)
-            candidate = report.final_output
-            blocked = not report.is_safe or report.fallback_used
-
-            if not isinstance(candidate, str) or not candidate.strip():
-                raise ValueError("Invalid validated response")
-
-            redaction = self.cortex.security_manager.redact_sensitive_data(
-                candidate, is_output=True
-            )
-            safe_response = redaction["content"]
-
-            if not isinstance(safe_response, str) or not safe_response.strip():
-                raise ValueError("Invalid redacted response")
-
-            final_report = validator.validate(safe_response)
-
-            if not final_report.is_safe or final_report.fallback_used:
-                return safe_fallback, True
-
-            return safe_response, blocked
-
-        except Exception:
-            logger.warning("Zoe final response validation failed")
-            return safe_fallback, True
 
     def _protect_history_input(self, message: str) -> str:
         """Protect user content before conversation history storage."""
@@ -156,7 +137,6 @@ class ZoeAgent(IStreamingAgent):
             data_sources=[
                 DataSourceSpec(
                     source_type=DataSourceType.VECTOR_DB,
-                    query=request.message,
                     limit=5,
                     enabled=True,
                     config=retrieval_config
@@ -211,12 +191,12 @@ class ZoeAgent(IStreamingAgent):
                 ctx = self.zoe_core.prepare_context(request.message, u_ctx, session_id)
                 
                 final_res = self.zoe_core.post_process_response(llm_res, ctx)
-                final_res, output_blocked = self._validate_final_response(
+                final_res, output_blocked = (await asyncio.to_thread(self._validate_final_response,
                     final_res
-                )
-                safe_user_message = self._protect_history_input(
+                ))
+                safe_user_message = (await asyncio.to_thread(self._protect_history_input,
                     request.message
-                )
+                ))
                 
                 self.zoe_core.update_conversation(
                     session_id, safe_user_message, final_res
@@ -252,9 +232,9 @@ class ZoeAgent(IStreamingAgent):
             else:
                 logger.error("Cortex request failed")
                 fallback = self.zoe_core.get_fallback_response()
-                fallback, output_blocked = self._validate_final_response(
+                fallback, output_blocked = (await asyncio.to_thread(self._validate_final_response,
                     fallback
-                )
+                ))
 
                 previous_metadata = cortex_res.get("metadata") or {}
                 previous_guardrails = previous_metadata.get("guardrails") or {}
@@ -296,9 +276,9 @@ class ZoeAgent(IStreamingAgent):
                     "Please try again later."
                 )
 
-            error_res, output_blocked = self._validate_final_response(
+            error_res, output_blocked = (await asyncio.to_thread(self._validate_final_response,
                 error_res
-            )
+            ))
 
             return AgentResponse(
                 success=False,
@@ -343,9 +323,9 @@ class ZoeAgent(IStreamingAgent):
                     full_response, ctx
                 )
 
-                safe_response, output_blocked = self._validate_final_response(
+                safe_response, output_blocked = (await asyncio.to_thread(self._validate_final_response,
                     candidate
-                )
+                ))
 
                 # Never append content that changes previously delivered chunks.
                 if (
@@ -357,13 +337,13 @@ class ZoeAgent(IStreamingAgent):
                 else:
                     # Suppress unsafe or incompatible supplementary content.
                     post_processed = None
-                    history_response, _ = self._validate_final_response(
+                    history_response, _ = (await asyncio.to_thread(self._validate_final_response,
                         full_response
-                    )
+                    ))
 
-                safe_user_message = self._protect_history_input(
+                safe_user_message = (await asyncio.to_thread(self._protect_history_input,
                     request.message
-                )
+                ))
 
                 self.zoe_core.update_conversation(
                     session_id, safe_user_message, history_response

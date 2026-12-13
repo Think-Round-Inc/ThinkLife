@@ -23,6 +23,9 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import List, Optional, Union
 
+from filelock import FileLock, Timeout
+from config import settings
+
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +46,6 @@ VALID_REASONS = {
 }
 
 
-_UNSET = object()
 
 
 @dataclass
@@ -80,9 +82,45 @@ class HallucinationObservation:
 class HallucinationTracker:
     def __init__(
         self,
-        log_path: str = "logs/hallucination_observations.jsonl",
+        log_path: Optional[Union[str, Path]] = None,
     ):
-        self.log_path = Path(log_path)
+        configured_path = (
+            settings.hallucination_log_path
+            if log_path is None
+            else log_path
+        )
+
+        if not str(configured_path).strip():
+            raise ValueError("Invalid observation log path")
+
+        path = Path(configured_path)
+
+        if not path.is_absolute():
+            backend_dir = Path(__file__).resolve().parents[2]
+            path = backend_dir / path
+
+        self.log_path = path.absolute()
+
+        self.max_bytes = settings.hallucination_log_max_bytes
+        self.backup_count = settings.hallucination_log_backup_count
+
+        if (
+            not isinstance(self.max_bytes, int)
+            or isinstance(self.max_bytes, bool)
+            or self.max_bytes <= 0
+        ):
+            raise ValueError("Invalid observation log size limit")
+
+        if (
+            not isinstance(self.backup_count, int)
+            or isinstance(self.backup_count, bool)
+            or not 1 <= self.backup_count <= 100
+        ):
+            raise ValueError("Invalid observation backup count")
+
+        self.lock_path = self.log_path.with_name(
+            self.log_path.name + ".lock"
+        )
 
     @staticmethod
     def _is_finite_number(value) -> bool:
@@ -114,179 +152,43 @@ class HallucinationTracker:
                 "Groundedness score must be between 0 and 1"
             )
 
-    @staticmethod
-    def _bind_arguments(
-        args,
-        kwargs,
-        parameter_names,
-        method_name,
-    ) -> dict:
-        """
-        Bind positional and keyword arguments without
-        silently overwriting supplied values.
-        """
-
-        if len(args) > len(parameter_names):
-            raise TypeError(
-                f"{method_name} received too many "
-                "positional arguments"
-            )
-
-        bound = dict(zip(parameter_names, args))
-
-        for name, value in kwargs.items():
-            if name not in parameter_names:
-                raise TypeError(
-                    f"{method_name} received an "
-                    f"unexpected argument: {name}"
-                )
-
-            if name in bound:
-                raise TypeError(
-                    f"{method_name} received multiple "
-                    f"values for argument: {name}"
-                )
-
-            bound[name] = value
-
-        return bound
 
     def observe(
         self,
-        *args,
-        **kwargs,
-    ) -> Union[HallucinationObservation, dict]:
+        *,
+        status: str,
+        agent_name: Optional[str] = "zoe",
+        groundedness_score: Optional[float] = None,
+        reason: Optional[str] = None,
+        session_id: Optional[str] = None,
+        output_excerpt: Optional[str] = None,
+    ) -> dict:
         """
-        Record an observation using either supported interface.
+        Record an observation using explicit status values.
 
-        Existing staging interface:
-            observe(
-                flagged,
-                groundedness_score=None,
-                session_id=None,
-                agent_name=None,
-                reason=None,
-                output_excerpt=None,
-            )
-
-        US 2.2 interface:
-            observe(
-                status,
-                agent_name="zoe",
-                groundedness_score=None,
-                reason=None,
-            )
-
-        Both interfaces support positional and keyword arguments.
+        Persistence failures are reported through persisted.
+        Raw response excerpts are never stored.
         """
 
-        if "flagged" in kwargs and "status" in kwargs:
-            raise ValueError(
-                "Specify either flagged or status, not both"
-            )
+        if (
+            not isinstance(status, str)
+            or status not in VALID_STATUSES
+        ):
+            raise ValueError("Invalid observation status")
 
-        status_interface = (
-            "status" in kwargs
-            or (
-                bool(args)
-                and isinstance(args[0], str)
-            )
-        )
-
-        if status_interface:
-            if "flagged" in kwargs:
-                raise ValueError(
-                    "Specify either flagged or status, not both"
-                )
-
-            values = self._bind_arguments(
-                args,
-                kwargs,
-                (
-                    "status",
-                    "agent_name",
-                    "groundedness_score",
-                    "reason",
-                    "session_id",
-                    "output_excerpt",
-                ),
-                "observe",
-            )
-
-            status = values.get("status", _UNSET)
-
-            if (
-                not isinstance(status, str)
-                or status not in VALID_STATUSES
-            ):
-                raise ValueError(
-                    "Invalid observation status"
-                )
-
-            if status == "flagged":
-                flagged_value = True
-            elif status == "unflagged":
-                flagged_value = False
-            else:
-                flagged_value = None
-
-            agent_name = values.get(
-                "agent_name", "zoe"
-            )
-
+        if status == "flagged":
+            flagged_value = True
+        elif status == "unflagged":
+            flagged_value = False
         else:
-            values = self._bind_arguments(
-                args,
-                kwargs,
-                (
-                    "flagged",
-                    "groundedness_score",
-                    "session_id",
-                    "agent_name",
-                    "reason",
-                    "output_excerpt",
-                ),
-                "observe",
-            )
+            flagged_value = None
 
-            flagged_value = values.get(
-                "flagged", _UNSET
-            )
-
-            if not isinstance(flagged_value, bool):
-                raise ValueError(
-                    "Flagged must be a boolean"
-                )
-
-            status = (
-                "flagged"
-                if flagged_value
-                else "unflagged"
-            )
-
-            agent_name = values.get("agent_name")
-
-        groundedness_score = values.get(
-            "groundedness_score"
-        )
-
-        session_id = values.get("session_id")
-        reason = values.get("reason")
-
-        # Restrict reasons to predefined non-sensitive codes.
         if reason is not None:
             if (
                 not isinstance(reason, str)
                 or reason not in VALID_REASONS
             ):
-                if status_interface:
-                    raise ValueError(
-                        "Invalid observation reason"
-                    )
-
-                # Preserve legacy callers without storing
-                # arbitrary reason text.
-                reason = None
+                raise ValueError("Invalid observation reason")
 
         self._validate_score(groundedness_score)
 
@@ -318,51 +220,85 @@ class HallucinationTracker:
                 "Failed to persist hallucination observation"
             )
 
-            # Preserve staging exception behavior
-            # for legacy callers.
-            if not status_interface:
-                raise
+        return {
+            "observation_id": obs.observation_id,
+            "timestamp": obs.timestamp,
+            "agent_name": obs.agent_name,
+            "status": obs.status,
+            "groundedness_score": obs.groundedness_score,
+            "reason": obs.reason,
+            "persisted": persisted,
+        }
 
-        if status_interface:
-            return {
-                "observation_id": obs.observation_id,
-                "timestamp": obs.timestamp,
-                "agent_name": obs.agent_name,
-                "status": obs.status,
-                "groundedness_score": obs.groundedness_score,
-                "reason": obs.reason,
-                "persisted": persisted,
-            }
+    def _backup_path(self, index: int) -> Path:
+        return self.log_path.with_name(
+            f"{self.log_path.name}.{index}"
+        )
 
-        # Preserve the staging dataclass return type.
-        return obs
+    @staticmethod
+    def _verify_regular_file(path: Path) -> None:
+        if path.is_symlink():
+            raise OSError("Invalid observation storage file")
+
+        if path.exists() and not path.is_file():
+            raise OSError("Invalid observation storage file")
+
+    def _rotate(self) -> None:
+        for index in range(1, self.backup_count + 1):
+            self._verify_regular_file(self._backup_path(index))
+
+        for index in range(self.backup_count, 1, -1):
+            previous = self._backup_path(index - 1)
+            destination = self._backup_path(index)
+
+            if previous.exists():
+                previous.replace(destination)
+
+        self.log_path.replace(self._backup_path(1))
 
     def _persist(
         self,
         obs: HallucinationObservation,
     ) -> None:
+        stored_observation = asdict(obs)
+        stored_observation.pop("output_excerpt", None)
+
+        payload = (
+            json.dumps(stored_observation, allow_nan=False)
+            + "\n"
+        ).encode("utf-8")
+
+        if len(payload) > self.max_bytes:
+            raise ValueError("Observation exceeds storage limit")
+
         self.log_path.parent.mkdir(
             parents=True,
             exist_ok=True,
         )
 
-        stored_observation = asdict(obs)
+        self._verify_regular_file(self.lock_path)
 
-        # Never persist generated response excerpts.
-        stored_observation.pop(
-            "output_excerpt", None
-        )
+        try:
+            with FileLock(str(self.lock_path), timeout=2):
+                self._verify_regular_file(self.log_path)
 
-        serialized = json.dumps(
-            stored_observation,
-            allow_nan=False,
-        )
+                if self.log_path.exists():
+                    current_size = self.log_path.stat().st_size
 
-        with self.log_path.open(
-            "a",
-            encoding="utf-8",
-        ) as file:
-            file.write(serialized + "\n")
+                    if (
+                        current_size > 0
+                        and current_size + len(payload)
+                        > self.max_bytes
+                    ):
+                        self._rotate()
+
+                with self.log_path.open("ab") as file:
+                    file.write(payload)
+
+        except Timeout:
+            raise OSError(
+                "Observation storage lock unavailable"
+            ) from None
 
     def _normalize_observation(
         self,
@@ -455,99 +391,80 @@ class HallucinationTracker:
         self,
     ) -> List[HallucinationObservation]:
         """
-        Load valid observations from either historical format.
+        Load valid observations from retained log files,
+        supporting both historical record formats.
         """
 
-        if not self.log_path.exists():
+        if not self.log_path.parent.exists():
             return []
 
         observations = []
 
         try:
-            with self.log_path.open("rb") as file:
-                for raw_line in file:
-                    try:
-                        line = raw_line.decode(
-                            "utf-8"
-                        ).strip()
+            self._verify_regular_file(self.lock_path)
 
-                        if not line:
-                            continue
+            with FileLock(str(self.lock_path), timeout=2):
+                paths = [
+                    self._backup_path(index)
+                    for index in range(
+                        self.backup_count, 0, -1
+                    )
+                ]
 
-                        observation = json.loads(line)
+                paths.append(self.log_path)
 
-                        observations.append(
-                            self._normalize_observation(
-                                observation
-                            )
-                        )
+                for path in paths:
+                    self._verify_regular_file(path)
 
-                    except (
-                        ValueError,
-                        TypeError,
-                        OverflowError,
-                    ):
-                        logger.warning(
-                            "Skipping malformed observation"
-                        )
+                    if not path.exists():
+                        continue
 
-        except OSError:
+                    with path.open("rb") as file:
+                        for raw_line in file:
+                            try:
+                                line = raw_line.decode(
+                                    "utf-8"
+                                ).strip()
+
+                                if not line:
+                                    continue
+
+                                observation = json.loads(line)
+
+                                observations.append(
+                                    self._normalize_observation(
+                                        observation
+                                    )
+                                )
+
+                            except (
+                                ValueError,
+                                TypeError,
+                                OverflowError,
+                            ):
+                                logger.warning(
+                                    "Skipping malformed observation"
+                                )
+
+        except (OSError, Timeout):
             logger.warning(
                 "Failed to read hallucination observations"
             )
+            return []
 
         return observations
 
     def hallucination_rate(
         self,
-        *args,
-        **kwargs,
+        *,
+        agent_name: Optional[str] = None,
+        since_timestamp: Optional[float] = None,
     ) -> dict:
         """
         Calculate the suspected hallucination observation rate.
 
-        Supports staging's timestamp-first argument order
-        and US 2.2's agent-first argument order.
-
         Unevaluated observations are excluded from the rate.
         """
-
-        if args and (
-            isinstance(args[0], str)
-            or (
-                args[0] is None
-                and (
-                    "since_timestamp" in kwargs
-                    or (
-                        len(args) > 1
-                        and self._is_finite_number(args[1])
-                    )
-                )
-            )
-        ):
-            parameter_names = (
-                "agent_name",
-                "since_timestamp",
-            )
-
-        else:
-            parameter_names = (
-                "since_timestamp",
-                "agent_name",
-            )
-
-        values = self._bind_arguments(
-            args,
-            kwargs,
-            parameter_names,
-            "hallucination_rate",
-        )
-
-        since_timestamp = values.get(
-            "since_timestamp"
-        )
-
-        agent_name = values.get("agent_name")
 
         observations = self.load_observations()
 

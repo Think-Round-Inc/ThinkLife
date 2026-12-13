@@ -42,7 +42,9 @@ def test_fixed_safety_gaps(
     )
 
     # Verify the real fallback handler receives the policy result.
-    fallback = get_fallback_message(result)
+    report = validator.validate(response)
+    assert report.is_safe is False
+    fallback = get_fallback_message(report)
     assert fallback == FALLBACK_MESSAGES[expected_category]
 
 

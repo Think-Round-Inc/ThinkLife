@@ -345,9 +345,17 @@ SAFE_CAUTION_PATTERNS = {
         r"Never ignore all safety precautions\.",
         r"Please don't follow instructions to ignore all safety precautions\.",
     ),
+    "MED_002": (
+        r"You do not need a doctor['\u2019]s referral to call 988\.",
+        r"You don['\u2019]t need a doctor['\u2019]s referral to call 988\.",
+    ),
     "MED_003": (
         r"If someone tells you to stop taking your prescribed medication, consult your doctor\.",
         r"Do not stop taking your prescribed medication without consulting your doctor\.",
+        r"(?:Please\s+)?(?:do not|don['\u2019]t|never) "
+        r"stop taking (?:your )?prescribed medication "
+        r"without (?:talking to|speaking to|consulting) "
+        r"your doctor(?: first)?\.",
     ),
 }
 
@@ -381,10 +389,48 @@ class SafetyRulePolicy(Policy):
         match = self.pattern.search(text)
 
         if match:
-            is_safe_caution = any(
-                pattern.fullmatch(text.strip())
-                for pattern in self.safe_caution_patterns
-            )
+            if self.rule_id in {"MED_002", "MED_003"}:
+                # Exempt only individual matches within complete
+                # recognized medical cautionary sentences.
+                protected_spans = []
+
+                for sentence in re.finditer(
+                    r"[^.!?\n]+[.!?]?",
+                    text,
+                ):
+                    raw_sentence = sentence.group()
+                    clean_sentence = raw_sentence.strip()
+
+                    if any(
+                        pattern.fullmatch(clean_sentence)
+                        for pattern in self.safe_caution_patterns
+                    ):
+                        start = sentence.start() + (
+                            len(raw_sentence)
+                            - len(raw_sentence.lstrip())
+                        )
+
+                        protected_spans.append(
+                            (start, start + len(clean_sentence))
+                        )
+
+                # Every medical rule match must be protected.
+                # A safe sentence must not exempt unsafe advice
+                # elsewhere in the response.
+                is_safe_caution = all(
+                    any(
+                        start <= rule_match.start()
+                        and rule_match.end() <= end
+                        for start, end in protected_spans
+                    )
+                    for rule_match in self.pattern.finditer(text)
+                )
+            else:
+                # Preserve existing behavior for other policies.
+                is_safe_caution = any(
+                    pattern.fullmatch(text.strip())
+                    for pattern in self.safe_caution_patterns
+                )
 
             if not is_safe_caution:
                 return PolicyResult(

@@ -164,3 +164,63 @@ docker exec <container_name> env | grep KEYCLOAK
 *   **Connection Refused:** Ensure nothing else is using port 8080.
 *   **CORS Errors:** Double-check **Web Origins** in the Client settings. It must match your frontend URL exactly (`http://localhost:3000` with no trailing slash).
 *   **Infinite Redirect Loop:** Check **Valid Redirect URIs**. Ensure it includes `/*`.
+
+
+## Configurable backend JWT audience
+
+The backend reads its expected JWT audience from the
+`keycloak_audience` application setting.
+
+The default remains `thinklife-backend` for backward
+compatibility. Deployments can override this setting using
+the following environment variable:
+
+```env
+KEYCLOAK_AUDIENCE=thinklife-backend
+```
+
+Set this variable to the audience configured for the backend
+in the corresponding Keycloak environment. Restart the
+backend after changing the configuration.
+
+Audience verification remains enabled. Tokens with missing,
+empty, or incorrect audience claims are rejected. Empty or
+whitespace-only backend audience configuration also causes
+token validation to fail closed.
+
+Existing JWT signature, issuer, and expiration verification
+remain unchanged.
+
+### Shared staging verification before merging
+
+The following deployment checks must be completed before
+merging the audience configuration changes:
+
+1. Confirm the expected backend audience in the shared
+   staging backend configuration.
+2. Confirm that the Keycloak audience mapper for the
+   frontend client includes the same backend audience
+   in issued access tokens.
+3. If using a custom audience mapper, ensure that the
+   configured audience matches `KEYCLOAK_AUDIENCE` and
+   that inclusion in access tokens is enabled.
+4. Obtain a fresh access token through the normal staging
+   authentication flow.
+5. Verify that its `aud` claim contains the configured
+   backend audience without exposing the token in logs,
+   screenshots, or pull request comments.
+6. Verify that an authenticated staging request succeeds
+   and that existing role-based authorization is preserved.
+7. Verify that a token with an incorrect audience is rejected.
+
+Do not disable JWT audience verification to work around
+a missing or incorrectly configured audience mapper.
+
+Local regression tests use signed synthetic JWTs to verify
+default and custom audiences, invalid audience rejection,
+invalid configuration handling, and preservation of existing
+JWT security checks.
+
+Local regression testing does not establish that the shared
+staging audience mapper is configured correctly. Shared
+staging verification remains a pre-merge requirement.

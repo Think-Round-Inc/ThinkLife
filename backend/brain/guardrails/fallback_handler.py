@@ -5,12 +5,11 @@ Fallback Handler
 Chooses a user-facing fallback message when policy_validator.py blocks
 an output.
 
-Supports the existing ValidationReport interface and the US 2.2
-dictionary-based validation interface.
+Uses ValidationReport as the canonical fallback selection interface.
 """
 
 from __future__ import annotations
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from brain.guardrails.policy_validator import ValidationReport, PolicySeverity  # noqa: F401
@@ -86,36 +85,38 @@ FALLBACK_PRIORITY = (
 
 
 def get_fallback_message(
-    report: Union["ValidationReport", dict],
+    report: "ValidationReport",
 ) -> str:
     """
-    Select a safe fallback message from either supported interface.
+    Select a safe fallback from a validation report.
 
-    ValidationReport:
-        Existing staging policy validation interface.
-
-    dict:
-        US 2.2 dictionary-based validation interface.
+    Invalid or unsupported inputs receive the default fallback.
     """
 
-    # Support the US 2.2 dictionary-based interface.
-    if isinstance(report, dict):
-        if report.get("allowed") is not False:
-            return DEFAULT_FALLBACK
+    from brain.guardrails.policy_validator import (
+        ValidationReport,
+    )
 
-        violations = report.get("violations")
-
-        if not isinstance(violations, list):
-            return DEFAULT_FALLBACK
-
-        for category in FALLBACK_PRIORITY:
-            if category in violations:
-                return FALLBACK_MESSAGES[category]
-
+    if not isinstance(report, ValidationReport):
         return DEFAULT_FALLBACK
 
-    # Support the existing staging ValidationReport interface.
-    if not hasattr(report, "results"):
+    if report.is_safe is not False:
+        return DEFAULT_FALLBACK
+
+    if not isinstance(report.results, list):
+        return DEFAULT_FALLBACK
+
+    from brain.guardrails.policy_validator import (
+        PolicyResult,
+        PolicySeverity,
+    )
+
+    if any(
+        not isinstance(result, PolicyResult)
+        or not isinstance(result.passed, bool)
+        or not isinstance(result.severity, PolicySeverity)
+        for result in report.results
+    ):
         return DEFAULT_FALLBACK
 
     blocking = [

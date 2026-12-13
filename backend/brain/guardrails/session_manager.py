@@ -58,6 +58,7 @@ class SessionManager:
         self.keycloak_url = settings.keycloak_url
         self.keycloak_realm = settings.keycloak_realm
         self.keycloak_client_id = settings.keycloak_client_id
+        self.keycloak_audience = settings.keycloak_audience
 
         self.sessions: Dict[str, UserSession] = {}
         self.user_sessions: Dict[str, list] = {}
@@ -114,6 +115,15 @@ class SessionManager:
     async def validate_token(self, token: str) -> Dict[str, Any]:
         if not token: return {"valid": False, "error": "No token"}
 
+        if (
+            not isinstance(self.keycloak_audience, str)
+            or not self.keycloak_audience.strip()
+        ):
+            return {
+                "valid": False,
+                "error": "Invalid Keycloak audience configuration",
+            }
+
         try:
             unverified = jwt.decode(token, options={"verify_signature": False})
             issuer = unverified.get("iss")
@@ -138,7 +148,7 @@ class SessionManager:
                     f"-----BEGIN PUBLIC KEY-----\n{key}\n-----END PUBLIC KEY-----",
                     algorithms=["RS256"],
                     issuer=expected,
-                    audience="thinklife-backend",
+                    audience=self.keycloak_audience,
                     options={"verify_exp": True}
                 )
 

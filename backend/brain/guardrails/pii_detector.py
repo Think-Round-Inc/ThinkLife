@@ -27,6 +27,10 @@ class PIIDetector:
 
         return _shared_analyzer
 
+    def warm_up(self) -> None:
+        """Initialize the shared analyzer before serving requests."""
+        self._get_analyzer()
+
     @staticmethod
     def _is_crisis_text_line_false_positive(
         text: str,
@@ -101,6 +105,8 @@ class PIIDetector:
         contact_patterns = (
             r"\bCrisis\s+Text\s+Line\s+at\s+741741\b",
             r"\btext\s+HOME\s+to\s+741741\b",
+            r"\btext\s+741741\s+for\s+"
+            r"(?:crisis\s+support|crisis\s+help)\b",
         )
 
         relative_start = entity.start - sentence_start
@@ -189,17 +195,62 @@ class PIIDetector:
             filtered_results = []
 
             for entity in results:
-                # Preserve existing public organization
-                # and public phone number exceptions.
-                if entity.entity_type in (
-                    "PERSON",
-                    "PHONE_NUMBER",
-                ):
-                    if any(
-                        start <= entity.start
-                        and entity.end <= end
-                        for start, end in protected_spans
-                    ):
+                # Preserve only complete approved spans.
+                # Do not apply PERSON exceptions to phone
+                # entities or exempt partial contact wording.
+                entity_span = (entity.start, entity.end)
+
+                if entity_span in protected_spans:
+                    protected_text = text[
+                        entity.start:entity.end
+                    ]
+
+                    if entity.entity_type == "PERSON":
+                        if any(
+                            character.isalpha()
+                            for character in protected_text
+                        ):
+                            continue
+
+                    elif entity.entity_type == "PHONE_NUMBER":
+                        if (
+                            any(
+                                character.isdigit()
+                                for character in protected_text
+                            )
+                            and re.fullmatch(
+                                r"[0-9+(). \t-]+",
+                                protected_text,
+                            )
+                        ):
+                            continue
+
+                # Preserve partial PERSON detections only
+                # inside an explicitly approved organization.
+                if entity.entity_type == "PERSON":
+                    for start, end in protected_spans:
+                        if not (
+                            start <= entity.start
+                            and entity.end <= end
+                        ):
+                            continue
+
+                        # Local import avoids a module-level
+                        # circular dependency.
+                        from .security_manager import SecurityManager
+
+                        organization = text[start:end].casefold()
+
+                        if any(
+                            organization == approved.casefold()
+                            for approved in
+                            SecurityManager.PUBLIC_CRISIS_ORGANIZATIONS
+                        ):
+                            break
+                    else:
+                        organization = None
+
+                    if organization is not None:
                         continue
 
                 # Narrow exception for the confirmed

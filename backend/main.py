@@ -30,7 +30,8 @@ warnings.filterwarnings("ignore", message="You are using a Python version.*past 
 
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 # Configure root logging (correlation-ID-aware) before anything else logs.
@@ -50,7 +51,9 @@ from agents.zoe import ZoeService
 from agents.zoe.tts_service import tts_service
 from middleware.keycloak_auth import KeycloakAuthMiddleware, get_user_context, extract_token_from_header, extract_token_from_cookie, get_user_id
 from middleware.validation_middleware import PayloadValidationMiddleware
+import asyncio
 from brain.guardrails import SessionManager
+from brain.guardrails.pii_detector import PIIDetector
 from plugins import get_plugin_registry, register_builtin_plugins
 from background import get_background_queue
 from evaluation import initialize_langfuse_client, flush_langfuse
@@ -85,6 +88,20 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(
             "Aborting startup due to missing required configuration: "
             + "; ".join(startup_problems)
+        )
+
+    # Initialize the shared PII analyzer before serving requests.
+    try:
+        await asyncio.to_thread(PIIDetector().warm_up)
+        logger.info("Shared PII analyzer initialized")
+    except Exception:
+        if settings.environment == "production":
+            raise RuntimeError(
+                "PII analyzer initialization failed during startup"
+            ) from None
+        logger.warning(
+            "PII analyzer warm-up failed; "
+            "request-time protection remains fail-closed"
         )
 
     # Brain Config
@@ -130,6 +147,63 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+@app.exception_handler(RequestValidationError)
+async def safe_request_validation_error(
+    request: Request,
+    exc: RequestValidationError,
+) -> JSONResponse:
+    """Return validation errors without exposing rejected request data."""
+    safe_locations = {
+        "body", "query", "path", "header", "cookie",
+        "message", "application", "user_context",
+        "metadata", "user_id", "session_id",
+        "ace_score", "avatar_mode", "test_tts",
+    }
+
+    safe_messages = {
+        "missing": "Field required",
+        "string_type": "Input should be a valid string",
+        "string_too_short": "String is too short",
+        "string_too_long": "String is too long",
+        "dict_type": "Input should be a valid dictionary",
+        "list_type": "Input should be a valid list",
+        "bool_type": "Input should be a valid boolean",
+        "int_type": "Input should be a valid integer",
+        "float_type": "Input should be a valid number",
+        "json_invalid": "Invalid JSON",
+        "value_error": "Invalid field value",
+    }
+
+    details = []
+
+    for error in exc.errors():
+        error_type = error.get("type")
+
+        if error_type not in safe_messages:
+            error_type = "value_error"
+
+        location = []
+
+        for part in error.get("loc", ()):
+            if isinstance(part, str) and part in safe_locations:
+                location.append(part)
+            elif type(part) is int:
+                location.append(part)
+            else:
+                location.append("[redacted]")
+
+        details.append({
+            "type": error_type,
+            "loc": location,
+            "msg": safe_messages[error_type],
+        })
+
+    return JSONResponse(
+        status_code=422,
+        content={"detail": details},
+    )
+
+
 # Middleware registration order matters: Starlette treats the LAST-added
 # middleware as the OUTERMOST layer (it sees the request first, the response
 # last). To get an effective request-time order of
@@ -151,12 +225,77 @@ app.add_middleware(
 
 
 # Models
+
+from pydantic import JsonValue
+
+
+def _validate_request_json_values(value):
+    """Reject non-finite numbers in request JSON values."""
+    import math
+
+    pending = [value]
+
+    while pending:
+        current = pending.pop()
+
+        if isinstance(current, dict):
+            pending.extend(current.values())
+        elif isinstance(current, list):
+            pending.extend(current)
+        elif isinstance(current, float):
+            if not math.isfinite(current):
+                raise ValueError(
+                    "Request numbers must be finite"
+                )
+
+    return value
+
+
+def _validate_request_user_context(value):
+    """Validate known client context fields without dropping extras."""
+    import math
+
+    if "ace_score" in value:
+        score = value["ace_score"]
+
+        if (
+            type(score) not in (int, float)
+            or not 0 <= score <= 10
+            or not math.isfinite(score)
+        ):
+            raise ValueError(
+                "ace_score must be a finite number from 0 to 10"
+            )
+
+    for field_name in ("avatar_mode", "test_tts"):
+        if (
+            field_name in value
+            and type(value[field_name]) is not bool
+        ):
+            raise ValueError(
+                f"{field_name} must be a boolean"
+            )
+
+    if "session_id" in value:
+        session_id = value["session_id"]
+
+        if (
+            session_id is not None
+            and not isinstance(session_id, str)
+        ):
+            raise ValueError(
+                "Context session_id must be a string or null"
+            )
+
+    return _validate_request_json_values(value)
+
+
 class APIBrainRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=10000)
     application: str
-    user_context: Dict[str, Any] = Field(default_factory=dict)
+    user_context: Dict[str, JsonValue] = Field(default_factory=dict)
     session_id: Optional[str] = None
-    metadata: Optional[Dict[str, Any]] = None
+    metadata: Optional[Dict[str, JsonValue]] = None
 
     @field_validator("message")
     @classmethod
@@ -164,6 +303,17 @@ class APIBrainRequest(BaseModel):
         if not v.strip():
             raise ValueError("message must not be blank")
         return v
+
+    @field_validator("user_context")
+    @classmethod
+    def validate_user_context(cls, value):
+        return _validate_request_user_context(value)
+
+    @field_validator("metadata")
+    @classmethod
+    def validate_metadata(cls, value):
+        return _validate_request_json_values(value)
+
 
 class APIBrainResponse(BaseModel):
     success: bool
@@ -192,8 +342,8 @@ class ChatMessageRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=10000)
     user_id: Optional[str] = None
     session_id: Optional[str] = None
-    user_context: Dict[str, Any] = {}
-    metadata: Optional[Dict[str, Any]] = None
+    user_context: Dict[str, JsonValue] = Field(default_factory=dict)
+    metadata: Optional[Dict[str, JsonValue]] = None
 
     @field_validator("message")
     @classmethod
@@ -202,6 +352,17 @@ class ChatMessageRequest(BaseModel):
         if not stripped:
             raise ValueError("message must not be blank")
         return v
+
+    @field_validator("user_context")
+    @classmethod
+    def validate_user_context(cls, value):
+        return _validate_request_user_context(value)
+
+    @field_validator("metadata")
+    @classmethod
+    def validate_metadata(cls, value):
+        return _validate_request_json_values(value)
+
 
 
 # Dependencies
