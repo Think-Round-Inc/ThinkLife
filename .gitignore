@@ -79,6 +79,9 @@ logs/
 # =========================
 *.db
 *.sqlite3
+backend/chroma_db/
+backend/replication_data/
+index_version.txt.*
 
 # =========================
 # IDE / Editor

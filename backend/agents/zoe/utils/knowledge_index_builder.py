@@ -5,27 +5,31 @@ Run from backend: python -m agents.zoe.utils.knowledge_index_builder
 import argparse
 import hashlib
 import json
-import os
+import re
+import logging
 import time
 import uuid
 from pathlib import Path
 import chromadb
 import pandas as pd
-from dotenv import load_dotenv
 from langchain_core.documents import Document
+from config import settings
 from brain.data_sources.embedding_config import (
     resolve_embedding_config, create_embeddings, read_manifest, compatible, write_manifest,
 )
+
 BACKEND_DIR = Path(__file__).resolve().parents[3]
-load_dotenv(BACKEND_DIR / '.env')
-CONTEXT_PATH = BACKEND_DIR / Path(os.getenv('CONTEXT_TXT_PATH', 'data/context.txt')).expanduser()
-KNOWLEDGE_JSON_PATH = BACKEND_DIR / Path(os.getenv('KNOWLEDGE_JSON_PATH', 'data/knowledge_base.json')).expanduser()
-EMPATHY_CSV_PATH = BACKEND_DIR / Path(os.getenv('EMPATHY_CSV_PATH', 'data/empathetic_dialogues_train.csv')).expanduser()
-CHROMA_MODE = os.getenv('ZOE_CHROMA_MODE', 'local').strip().lower()
-CHROMA_DB_DIR = (BACKEND_DIR / Path(os.getenv('CHROMA_DB_DIR', 'chroma_db')).expanduser()).resolve()
-CHROMA_COLLECTION_NAME = os.getenv('CHROMA_COLLECTION_NAME', 'zoe_knowledge')  # legacy compatibility
-MAX_EMPATHY_EXAMPLES = int(os.getenv('MAX_EMPATHY_EXAMPLES', '500'))
-BATCH_SIZE = int(os.getenv('BATCH_INDEX_SIZE', '25'))
+CONTEXT_PATH = BACKEND_DIR / Path(settings.context_txt_path).expanduser()
+KNOWLEDGE_JSON_PATH = BACKEND_DIR / Path(settings.knowledge_json_path).expanduser()
+EMPATHY_CSV_PATH = BACKEND_DIR / Path(settings.empathy_csv_path).expanduser()
+CHROMA_MODE = settings.zoe_chroma_mode.strip().lower()
+CHROMA_DB_DIR = Path(settings.zoe_vector_db_path_resolved)
+CHROMA_COLLECTION_NAME = settings.chroma_collection_name  # legacy compatibility
+MAX_EMPATHY_EXAMPLES = settings.max_empathy_examples
+BATCH_SIZE = settings.batch_index_size
+logger = logging.getLogger(__name__)
+RETAIN_GENERATIONS = 3
+PRUNE_OFFLINE = False
 CHUNK_SIZE = 300
 CHUNK_OVERLAP = 50
 EMBEDDING_PROVIDER, EMBEDDING_MODEL = resolve_embedding_config()
@@ -33,14 +37,14 @@ COLLECTION_NAMES = {'context': 'zoe_context', 'knowledge': 'zoe_knowledge_shard'
 PRIMARY_PORT = None
 REPLICA_PORTS = ()
 if CHROMA_MODE == 'replica':
-    PRIMARY_PORT = int(os.getenv('ZOE_CHROMA_PRIMARY_PORT', '8020'))
-    port_setting = os.getenv('ZOE_CHROMA_READ_PORTS')
+    PRIMARY_PORT = settings.zoe_chroma_primary_port
+    port_setting = settings.zoe_chroma_read_ports
     REPLICA_PORTS = (tuple(int(p.strip()) for p in port_setting.split(',') if p.strip())
                      if port_setting else
-                     (int(os.getenv('ZOE_CHROMA_READ1_PORT', '8022')),
-                      int(os.getenv('ZOE_CHROMA_READ2_PORT', '8023'))))
-CHROMA_HOST = os.getenv('ZOE_CHROMA_HOST', 'localhost')
-INDEX_VERSION_FILE = BACKEND_DIR / Path(os.getenv('ZOE_INDEX_VERSION_FILE', 'agents/zoe/data/index_version.txt')).expanduser()
+                     (settings.zoe_chroma_read1_port,
+                      settings.zoe_chroma_read2_port))
+CHROMA_HOST = settings.zoe_chroma_host
+INDEX_VERSION_FILE = BACKEND_DIR / Path(settings.zoe_index_version_file).expanduser()
 INDEX_VERSION_FILE = INDEX_VERSION_FILE.with_name(INDEX_VERSION_FILE.name + '.' + CHROMA_MODE)
 def collection_name(name, version):
     return f'{name}_{version}' if version else name
@@ -183,8 +187,60 @@ def active_version():
     return manifest['version'] if manifest else None
 
 
-def publish_index_version(version, dimensions):
-    return write_manifest(INDEX_VERSION_FILE, version, EMBEDDING_PROVIDER, EMBEDDING_MODEL, dimensions)
+def publication_history(manifest):
+    if not manifest:
+        return []
+    history = manifest.get('history', [manifest['version']])
+    if (not isinstance(history, list) or not history
+            or any(not isinstance(v, str) or not re.fullmatch(r'[a-f0-9]{32}', v) for v in history)
+            or len(set(history)) != len(history) or history[-1] != manifest['version']):
+        raise RuntimeError('Invalid index publication history; refusing cleanup')
+    return history
+
+
+def publish_index_version(version, dimensions, history):
+    return write_manifest(INDEX_VERSION_FILE, version, EMBEDDING_PROVIDER, EMBEDDING_MODEL,
+                          dimensions, history=history)
+
+
+def _delete_generation(version):
+    """Delete only exact generation names; never delete the published version."""
+    if not re.fullmatch(r'[a-f0-9]{32}', version):
+        raise ValueError('Invalid generation for cleanup')
+    manifest = read_manifest(INDEX_VERSION_FILE)
+    if manifest and manifest['version'] == version:
+        raise RuntimeError('Refusing to delete active generation')
+    factories = [get_index_client]
+    if CHROMA_MODE == 'replica':
+        factories.extend(lambda port=port: client_at(port) for port in REPLICA_PORTS)
+    complete = True
+    for factory in factories:
+        try:
+            client = factory()
+            names = {x if isinstance(x, str) else x.name for x in client.list_collections()}
+            for base in COLLECTION_NAMES.values():
+                name = collection_name(base, version)
+                if name in names:
+                    try:
+                        client.delete_collection(name=name)
+                    except Exception:
+                        complete = False
+                        logger.exception('Could not delete %s; cleanup requires retry', name)
+        except Exception:
+            complete = False
+            logger.exception('Could not access index instance for cleanup')
+    return complete
+
+
+def _prune_history(history):
+    # Readers must be stopped across all instances before this maintenance operation.
+    obsolete = history[:-RETAIN_GENERATIONS]
+    if obsolete and not PRUNE_OFFLINE:
+        logger.warning('Old generations retained: stop all retrieval readers and rebuild with --prune-offline')
+        return
+    for version in obsolete:
+        _delete_generation(version)
+
 
 def _copy_records(target, data):
     for offset in range(0, len(data['ids']), BATCH_SIZE):
@@ -244,8 +300,11 @@ def validate_configuration():
 def _rebuild(batch_size, benchmark=False, incremental=False):
     INDEX_VERSION_FILE.parent.mkdir(parents=True, exist_ok=True)
     lock = INDEX_VERSION_FILE.with_name(INDEX_VERSION_FILE.name + '.lock')
-    with lock.open('x'):
-        pass
+    try:
+        with lock.open('x'):
+            pass
+    except FileExistsError as exc:
+        raise RuntimeError(f'Index build lock exists: {lock}. Confirm no builder is running before manually removing a stale lock.') from exc
     try:
         return _build_generation(batch_size, benchmark, incremental)
     finally:
@@ -261,6 +320,7 @@ def _build_generation(batch_size, benchmark=False, incremental=False):
     prepare_documents(docs)
     primary = get_index_client()
     manifest = read_manifest(INDEX_VERSION_FILE)
+    history = publication_history(manifest)
     previous = manifest['version'] if manifest else None
     dimensions = len(get_embeddings().embed_query('embedding dimension check'))
     if not dimensions:
@@ -269,29 +329,42 @@ def _build_generation(batch_size, benchmark=False, incremental=False):
         print('No compatible previous generation; performing full rebuild')
         incremental = False
     version = uuid.uuid4().hex
-    existing_names = {x if isinstance(x, str) else x.name for x in primary.list_collections()}
-    changed_total = 0
-    for source, group in grouped.items():
-        base = COLLECTION_NAMES[source]
-        old_name = collection_name(base, previous)
-        target = primary.create_collection(name=collection_name(base, version))
-        changed = group
-        if incremental and old_name in existing_names:
-            old = _fetch_all(primary.get_collection(name=old_name), include=('documents', 'metadatas', 'embeddings'))
-            deleted, changed = _changed_documents(group, old)
-            excluded = set(deleted) | {generate_document_id(d.metadata['source_key']) for d in changed}
-            keep = [i for i, doc_id in enumerate(old['ids']) if doc_id not in excluded]
-            _copy_records(target, {key: [values[i] for i in keep] for key, values in old.items()})
-        _write_batches(target, changed, batch_size, dimensions=dimensions)
-        ids, texts, metadata = prepare_documents(group)
-        actual = _fetch_all(target, include=('documents', 'metadatas'))
-        if dict(zip(actual['ids'], zip(actual['documents'], actual['metadatas']))) != dict(zip(ids, zip(texts, metadata))):
-            raise RuntimeError(f'Index validation failed: {target.name}')
-        changed_total += len(changed)
-    verify_index(version=version)
-    if CHROMA_MODE == 'replica':
-        sync_replicas(benchmark=benchmark, version=version)
-    publish_index_version(version, dimensions)
+    try:
+        existing_names = {x if isinstance(x, str) else x.name for x in primary.list_collections()}
+        changed_total = 0
+        for source, group in grouped.items():
+            base = COLLECTION_NAMES[source]
+            old_name = collection_name(base, previous)
+            target = primary.create_collection(name=collection_name(base, version))
+            changed = group
+            if incremental and old_name in existing_names:
+                old = _fetch_all(primary.get_collection(name=old_name), include=('documents', 'metadatas', 'embeddings'))
+                deleted, changed = _changed_documents(group, old)
+                excluded = set(deleted) | {generate_document_id(d.metadata['source_key']) for d in changed}
+                keep = [i for i, doc_id in enumerate(old['ids']) if doc_id not in excluded]
+                _copy_records(target, {key: [values[i] for i in keep] for key, values in old.items()})
+            _write_batches(target, changed, batch_size, dimensions=dimensions)
+            ids, texts, metadata = prepare_documents(group)
+            actual = _fetch_all(target, include=('documents', 'metadatas'))
+            if dict(zip(actual['ids'], zip(actual['documents'], actual['metadatas']))) != dict(zip(ids, zip(texts, metadata))):
+                raise RuntimeError(f'Index validation failed: {target.name}')
+            changed_total += len(changed)
+        verify_index(version=version)
+        if CHROMA_MODE == 'replica':
+            sync_replicas(benchmark=benchmark, version=version)
+        publish_index_version(version, dimensions, history + [version])
+    except BaseException:
+        # Publication is atomic. If publication status cannot be read, do not delete.
+        try:
+            _delete_generation(version)
+        except Exception:
+            logger.exception('Failed-generation cleanup could not be completed safely')
+        raise
+    # Never roll back or delete a published generation on a pruning failure.
+    try:
+        _prune_history(history + [version])
+    except Exception:
+        logger.exception('Index published successfully; retention cleanup failed')
     print(f'Published {version}; indexed {len(docs)} chunks in {time.perf_counter()-start:.2f}s')
     return changed_total if incremental else len(docs)
 def full_rebuild(benchmark=False):
@@ -332,6 +405,7 @@ def print_configuration():
         print(f'Primary: {CHROMA_HOST}:{PRIMARY_PORT}')
         print(f'Replicas: {REPLICA_PORTS}')
     print(f'Collections: {COLLECTION_NAMES}')
+    print(f'Retention: {RETAIN_GENERATIONS} published generations (offline pruning: {PRUNE_OFFLINE})')
 def build_chroma_index():
     return full_rebuild()
 def choose_indexing_mode(benchmark=False):
@@ -350,7 +424,10 @@ if __name__ == '__main__':
                         help='Indexing mode for non-interactive execution')
     parser.add_argument('--batch-size', type=int, help='Batch size for batch indexing')
     parser.add_argument('--benchmark', action='store_true', help='Print indexing timings')
+    parser.add_argument('--prune-offline', action='store_true',
+                        help='Prune old published generations only after all retrieval readers are stopped')
     args = parser.parse_args()
+    PRUNE_OFFLINE = args.prune_offline
     if args.batch_size is not None:
         if args.batch_size <= 0:
             parser.error('--batch-size must be greater than zero')

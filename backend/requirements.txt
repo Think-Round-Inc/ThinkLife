@@ -7,9 +7,8 @@ python-dotenv
 openai
 langchain
 langchain-openai
-langchain-chroma
 langgraph
-chromadb
+chromadb==1.5.9
 python-multipart
 anthropic
 httpx

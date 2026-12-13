@@ -90,6 +90,8 @@ class WorkflowEngine:
         self._max_tracked_executions = 500
         self._vector_sources: Dict[str, Any] = {}
         self._vector_source_lock = asyncio.Lock()
+        self._vector_failures: Dict[str, tuple] = {}
+        self._vector_failure_cooldown = 30.0
         self._vector_sources_closing = False
 
         self.provider_semaphore = asyncio.Semaphore(settings.max_concurrent_provider_calls)
@@ -425,14 +427,28 @@ class WorkflowEngine:
         async with self._vector_source_lock:
             if self._vector_sources_closing:
                 raise RuntimeError("Workflow vector sources are shutting down")
+            failure = self._vector_failures.get(key)
+            if failure is not None:
+                retry_at, unavailable = failure
+                if time.monotonic() < retry_at:
+                    if unavailable:
+                        return None
+                    raise RuntimeError("Vector source startup cooldown active")
+                self._vector_failures.pop(key, None)
             if key not in self._vector_sources:
                 source = create_vector_data_source(DataSourceConfig(
                     source_id="vector_db", source_type=DataSourceType.VECTOR_DB, config=config
                 ))
                 try:
                     if not await source.initialize(config):
+                        if getattr(source, "_unavailable", False):
+                            await source.close()
+                            self._vector_failures[key] = (time.monotonic() + self._vector_failure_cooldown, True)
+                            return None
                         raise RuntimeError("Vector source initialization failed; see retrieval logs")
-                except BaseException:
+                except BaseException as exc:
+                    if isinstance(exc, Exception):
+                        self._vector_failures[key] = (time.monotonic() + self._vector_failure_cooldown, False)
                     try:
                         await source.close()
                     except Exception:
@@ -459,6 +475,8 @@ class WorkflowEngine:
 
                 config = ds_spec.config or {}
                 source = await self._get_vector_source(config)
+                if source is None:
+                    return {"source": source_name, "results": [], "count": 0}
                 query_res = await source.query(
                     query=ds_spec.query or request.message,
                     context={"filter": config.get("filter")},
@@ -1096,6 +1114,7 @@ If score >= 75, the response is acceptable. Below 75, it needs improvement."""
                 except Exception:
                     logger.exception("Failed to close vector source")
             self._vector_sources.clear()
+            self._vector_failures.clear()
         logger.info("Workflow Engine shutdown")
 
 # Singleton

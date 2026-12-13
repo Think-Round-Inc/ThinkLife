@@ -6,7 +6,6 @@ All domain logic (personality, prompts, conversation) stays in agents/zoe/
 import logging
 import sys
 import os
-from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -84,16 +83,15 @@ class ZoeAgent(IStreamingAgent):
             "current_message": request.message
         }
         
-        chroma_mode = os.getenv("ZOE_CHROMA_MODE", "local").strip().lower()
+        chroma_mode = settings.zoe_chroma_mode.strip().lower()
         retrieval_config = {"chroma_mode": chroma_mode}
         if chroma_mode == "local":
-            directory = Path(os.getenv("CHROMA_DB_DIR", "chroma_db")).expanduser()
-            retrieval_config["persist_directory"] = str((Path(backend_dir) / directory).resolve())
+            retrieval_config["persist_directory"] = settings.zoe_vector_db_path_resolved
         elif chroma_mode == "replica":
             retrieval_config.update({
-                "chroma_host": os.getenv("ZOE_CHROMA_HOST", "localhost"),
-                "read1_port": os.getenv("ZOE_CHROMA_READ1_PORT", "8022"),
-                "read2_port": os.getenv("ZOE_CHROMA_READ2_PORT", "8023")
+                "chroma_host": settings.zoe_chroma_host,
+                "read1_port": settings.zoe_chroma_read1_port,
+                "read2_port": settings.zoe_chroma_read2_port
             })
         provider, model = settings.default_llm()
         # penalties are OpenAI-API params; openrouter is OpenAI-compatible

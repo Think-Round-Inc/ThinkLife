@@ -5,6 +5,8 @@ import re
 import uuid
 from pathlib import Path
 
+from config import settings
+
 DEFAULT_MODELS = {
     'openrouter': 'openai/text-embedding-3-small',
     'openai': 'text-embedding-3-small',
@@ -12,11 +14,15 @@ DEFAULT_MODELS = {
 }
 
 
+class RetrievalUnavailable(RuntimeError):
+    """Expected absence of retrieval prerequisites."""
+
+
 def resolve_embedding_config(provider=None, model=None):
-    provider = (provider or os.getenv('EMBEDDING_PROVIDER') or 'openrouter').strip().lower()
+    provider = (provider or settings.embedding_provider or 'openrouter').strip().lower()
     if provider not in DEFAULT_MODELS:
         raise ValueError(f'Unsupported embedding provider: {provider}')
-    model = (model or os.getenv('EMBEDDING_MODEL') or DEFAULT_MODELS[provider]).strip()
+    model = (model or settings.embedding_model or DEFAULT_MODELS[provider]).strip()
     if not model:
         raise ValueError('Embedding model cannot be empty')
     return provider, model
@@ -32,9 +38,9 @@ def create_embeddings(provider=None, model=None):
         return HuggingFaceEmbeddings(model_name=model)
     from langchain_openai import OpenAIEmbeddings
     key_name = 'OPENROUTER_API_KEY' if provider == 'openrouter' else 'OPENAI_API_KEY'
-    key = os.getenv(key_name, '').strip()
+    key = (settings.provider_api_key(provider) or '').strip()
     if not key:
-        raise RuntimeError(f'{key_name} is required for {provider} embeddings')
+        raise RetrievalUnavailable(f'{key_name} is required for {provider} embeddings')
     options = {'base_url': 'https://openrouter.ai/api/v1', 'check_embedding_ctx_length': False} if provider == 'openrouter' else {}
     return OpenAIEmbeddings(model=model, api_key=key, **options)
 
@@ -62,11 +68,13 @@ def compatible(manifest, provider, model, dimensions):
                               manifest.get('embedding_dimensions')) == (provider, model, dimensions))
 
 
-def write_manifest(path, version, provider, model, dimensions):
+def write_manifest(path, version, provider, model, dimensions, *, history=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f'{path.name}.{uuid.uuid4().hex}.tmp')
     data = dict(version=version, embedding_provider=provider, embedding_model=model,
                 embedding_dimensions=dimensions)
+    if history is not None:
+        data['history'] = history
     try:
         temporary.write_text(json.dumps(data, sort_keys=True), encoding='utf-8')
         os.replace(temporary, path)

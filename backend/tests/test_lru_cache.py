@@ -1,6 +1,5 @@
 """Epic 3 regression tests for retrieval filtering, refresh and LRU caching."""
 import asyncio
-import os
 import time
 from unittest.mock import Mock
 
@@ -12,8 +11,8 @@ from brain.data_sources.embedding_config import write_manifest
 
 @pytest.fixture
 def mocked_source(monkeypatch, tmp_path):
-    monkeypatch.setenv('ZOE_RETRIEVAL_CACHE_ENABLED', 'true')
-    monkeypatch.setenv('ZOE_RETRIEVAL_CACHE_SIZE', '2')
+    monkeypatch.setattr(db.app_settings, 'zoe_retrieval_cache_enabled', True)
+    monkeypatch.setattr(db.app_settings, 'zoe_retrieval_cache_size', 2)
     source = db.create_vector_data_source()
     source._version_file = tmp_path / 'manifest.json'
     source._embedding_identity = ('openrouter', 'openai/text-embedding-3-small')
@@ -133,16 +132,16 @@ def test_reindex_refreshes_bm25_and_cache(mocked_source):
 def test_live_chroma_cache(monkeypatch):
     """Use an existing replica index; never create or delete live collections."""
     chromadb = pytest.importorskip('chromadb')
-    host = os.getenv('ZOE_CHROMA_HOST', 'localhost')
-    ports = os.getenv('ZOE_CHROMA_READ_PORTS') or ','.join([
-        os.getenv('ZOE_CHROMA_READ1_PORT', '8022'), os.getenv('ZOE_CHROMA_READ2_PORT', '8023')])
+    host = db.app_settings.zoe_chroma_host
+    ports = db.app_settings.zoe_chroma_read_ports or ','.join(map(str, [
+        db.app_settings.zoe_chroma_read1_port, db.app_settings.zoe_chroma_read2_port]))
     for port in ports.split(','):
         try:
             chromadb.HttpClient(host=host, port=int(port.strip())).heartbeat()
         except Exception as exc:
             pytest.skip(f'ChromaDB replica unavailable: {exc}')
-    monkeypatch.setenv('ZOE_RETRIEVAL_CACHE_ENABLED', 'true')
-    monkeypatch.setenv('ZOE_RETRIEVAL_CACHE_SIZE', '1000')
+    monkeypatch.setattr(db.app_settings, 'zoe_retrieval_cache_enabled', True)
+    monkeypatch.setattr(db.app_settings, 'zoe_retrieval_cache_size', 1000)
     source = db.create_vector_data_source()
 
     async def run():
@@ -166,3 +165,66 @@ def test_live_chroma_cache(monkeypatch):
             await source.close()
 
     asyncio.run(run())
+
+def test_manifest_parsed_only_when_changed(mocked_source, monkeypatch):
+    source, _, publish = mocked_source
+    reader = Mock(wraps=db.read_manifest)
+    monkeypatch.setattr(db, 'read_manifest', reader)
+
+    async def run():
+        await source.query('ThinkLife')
+        await source.query('ThinkLife')
+        await source.query('Zoe')
+        assert reader.call_count == 1
+        publish('b' * 32, 'ThinkLife updated')
+        await source.query('ThinkLife')
+        assert reader.call_count == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('all_fail', [False, True])
+def test_replica_failover_reuses_embedding(mocked_source, all_fail):
+    source, collections, _ = mocked_source
+    healthy = source._clients[0]
+    failed = Mock()
+    failed.get_collection.side_effect = lambda name: collections[name]
+    source._clients = [failed, healthy]
+    source._client_ports = [8022, 8023]
+    source._chroma_mode = 'replica'
+
+    async def run():
+        await source.refresh_sparse_index()
+        failed.get_collection.side_effect = ConnectionError('replica down')
+        if all_fail:
+            healthy.get_collection.side_effect = ConnectionError('replica down')
+            with pytest.raises(RuntimeError, match='All verified read replicas failed'):
+                await source.query('ThinkLife')
+        else:
+            assert await source.query('ThinkLife')
+        assert source._embeddings.embed_query.call_count == 1
+        assert source._route_counts[8022] == source._route_counts[8023] == 1
+
+    asyncio.run(run())
+
+
+def test_refresh_rejects_inconsistent_replicas(mocked_source, monkeypatch):
+    source, _, _ = mocked_source
+    source._clients.append(Mock())
+    source._client_ports = [8022, 8023]
+    source._chroma_mode = 'replica'
+    monkeypatch.setattr(source, '_snapshot', Mock(side_effect=[
+        {'a': ('first', {})}, {'a': ('different', {})}]))
+    with pytest.raises(RuntimeError, match='Empty or inconsistent generation'):
+        asyncio.run(source.refresh_sparse_index())
+
+
+def test_refresh_does_not_hide_duplicate_id_error(mocked_source, monkeypatch):
+    source, _, _ = mocked_source
+    source._clients.append(Mock())
+    source._client_ports = [8022, 8023]
+    source._chroma_mode = 'replica'
+    monkeypatch.setattr(source, '_snapshot', Mock(side_effect=[
+        RuntimeError('Duplicate ID across collections: a'), {'a': ('first', {})}]))
+    with pytest.raises(RuntimeError, match='Duplicate ID'):
+        asyncio.run(source.refresh_sparse_index())

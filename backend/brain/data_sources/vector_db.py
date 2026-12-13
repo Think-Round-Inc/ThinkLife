@@ -5,7 +5,6 @@ import copy
 import json
 import logging
 import math
-import os
 import re
 import statistics
 import threading
@@ -14,10 +13,11 @@ from cachetools import LRUCache
 from pathlib import Path
 from collections import Counter
 from typing import Any, Dict, List, Optional
+from config import settings as app_settings
 from ..specs import IDataSource, DataSourceType
 from .base_data_source import DataSourceConfig
 from .data_source_registry import get_data_source_registry
-from .embedding_config import resolve_embedding_config, create_embeddings, read_manifest, compatible
+from .embedding_config import resolve_embedding_config, create_embeddings, read_manifest, compatible, RetrievalUnavailable
 logger = logging.getLogger(__name__)
 try:
     import chromadb
@@ -29,7 +29,6 @@ except ImportError:
 TOKEN_PATTERN = re.compile("\\w+(?:['’-]\\w+)*", re.UNICODE)
 COLLECTION_NAMES = {'context': 'zoe_context', 'knowledge': 'zoe_knowledge_shard', 'empathy': 'zoe_empathy'}
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-DEFAULT_CHROMA_DIR = BACKEND_DIR / 'chroma_db'
 def collection_name(name, version):
     return f'{name}_{version}' if version else name
 def tokenize(text: str) -> List[str]:
@@ -114,24 +113,36 @@ class VectorDataSource(IDataSource):
         self._embedding_identity = None
         self._dimensions = None
         self._refresh_lock = asyncio.Lock()
-        self._cache = LRUCache(maxsize=int(os.getenv('ZOE_RETRIEVAL_CACHE_SIZE', '1000')))
+        self._cache = LRUCache(maxsize=app_settings.zoe_retrieval_cache_size)
         self._cache_lock = threading.RLock()
         self._cache_hits = self._cache_misses = 0
         self._cache_version = None
-        self._version_file = BACKEND_DIR / Path(os.getenv('ZOE_INDEX_VERSION_FILE', 'agents/zoe/data/index_version.txt')).expanduser()
-        self._cache_enabled = os.getenv('ZOE_RETRIEVAL_CACHE_ENABLED', 'true').lower() == 'true'
+        self._version_file = BACKEND_DIR / Path(app_settings.zoe_index_version_file).expanduser()
+        self._cache_enabled = app_settings.zoe_retrieval_cache_enabled
+        self._unavailable = False
+        self._manifest_lock = threading.Lock()
+        self._manifest_stamp = None
+        self._manifest = None
+        self._verified_clients = None
     def _validate_config(self) -> bool:
         return bool(get_data_source_registry().check_data_source_available('vector_db'))
     def _connect(self):
         settings = self.config.config or {}
-        self._chroma_mode = (settings.get('chroma_mode') or os.getenv('ZOE_CHROMA_MODE', 'local')).strip().lower()
-        base = BACKEND_DIR / Path(os.getenv('ZOE_INDEX_VERSION_FILE', 'agents/zoe/data/index_version.txt')).expanduser()
+        self._chroma_mode = (settings.get('chroma_mode') or app_settings.zoe_chroma_mode).strip().lower()
+        base = BACKEND_DIR / Path(app_settings.zoe_index_version_file).expanduser()
         self._version_file = base.with_name(base.name + '.' + self._chroma_mode)
         self._clients, self._client_ports = [], []
         if self._chroma_mode == 'local':
-            directory = (BACKEND_DIR / Path(settings.get('persist_directory') or os.getenv('CHROMA_DB_DIR', str(DEFAULT_CHROMA_DIR))).expanduser()).resolve()
+            directory = (BACKEND_DIR / Path(
+                settings.get('persist_directory')
+                or settings.get('db_path')
+                or app_settings.zoe_vector_db_path_resolved
+            ).expanduser()).resolve()
+
+            if directory.suffix.lower() == '.sqlite3':
+                directory = directory.parent
             if not (directory / 'chroma.sqlite3').is_file():
-                raise RuntimeError(f'Local index not found at {directory}; run the local index builder first')
+                raise RetrievalUnavailable(f'Local index not found at {directory}; run the local index builder first')
             client = chromadb.PersistentClient(path=str(directory))
             client.heartbeat()
             self._clients.append(client)
@@ -140,12 +151,15 @@ class VectorDataSource(IDataSource):
             return
         if self._chroma_mode != 'replica':
             raise ValueError(f'Unsupported ChromaDB mode: {self._chroma_mode}')
-        host = settings.get('chroma_host') or os.getenv('ZOE_CHROMA_HOST', 'localhost')
-        port_setting = os.getenv('ZOE_CHROMA_READ_PORTS')
+        host = settings.get('chroma_host') or app_settings.zoe_chroma_host
+        port_setting = app_settings.zoe_chroma_read_ports
         if port_setting:
             ports = tuple((int(p.strip()) for p in port_setting.split(',') if p.strip()))
         else:
-            ports = (int(settings.get('read1_port') or os.getenv('ZOE_CHROMA_READ1_PORT', '8022')), int(settings.get('read2_port') or os.getenv('ZOE_CHROMA_READ2_PORT', '8023')))
+            ports = (
+                int(settings.get('read1_port') or app_settings.zoe_chroma_read1_port),
+                int(settings.get('read2_port') or app_settings.zoe_chroma_read2_port),
+            )
         if not ports or len(set(ports)) != len(ports) or any(not 1 <= p <= 65535 for p in ports):
             raise ValueError('Specify one or more unique replica ports')
         self._clients, self._client_ports = ([], [])
@@ -170,17 +184,53 @@ class VectorDataSource(IDataSource):
                 records[doc_id] = (text, metadata)
         return records
     def _reload_sparse(self, version):
-        records = self._snapshot(self._clients[0], version)
-        if not records or any(self._snapshot(c, version) != records for c in self._clients[1:]):
-            raise RuntimeError('Empty or inconsistent generation')
+        records = None
+        verified = []
+        for index, client in enumerate(self._clients):
+            try:
+                candidate = self._snapshot(client, version)
+            except Exception:
+                if self._chroma_mode != 'replica':
+                    raise
+                try:
+                    client.heartbeat()
+                except Exception:
+                    logger.warning(
+                        'Replica %s unavailable during refresh',
+                        self._client_ports[index],
+                        exc_info=True
+                    )
+                    continue
+                raise
+            if not candidate or (records is not None and candidate != records):
+                raise RuntimeError('Empty or inconsistent generation')
+            records = candidate
+            verified.append(index)
+        if not records:
+            raise RuntimeError('No readable index generation')
         ids = sorted(records)
         texts = [records[i][0] for i in ids]
         metas = [records[i][1] for i in ids]
-        return ids, texts, metas, BM25Okapi([tokenize(t) or ['__empty__'] for t in texts])
+        return ids, texts, metas, BM25Okapi([tokenize(t) or ['__empty__'] for t in texts]), tuple(verified)
+    def _read_current_manifest(self):
+        with self._manifest_lock:
+            try:
+                stat = self._version_file.stat()
+            except FileNotFoundError:
+                self._manifest_stamp = self._manifest = None
+                raise RetrievalUnavailable('Index manifest not found; run the index builder')
+            stamp = (self._version_file, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            if stamp != self._manifest_stamp:
+                manifest = read_manifest(self._version_file)
+                if manifest is None:
+                    raise RuntimeError('Missing or legacy index manifest; rebuild the index')
+                self._manifest = manifest
+                self._manifest_stamp = stamp
+            return self._manifest
     def _current_version(self):
-        manifest = read_manifest(self._version_file)
+        manifest = self._read_current_manifest()
         if not compatible(manifest, *self._embedding_identity, self._dimensions):
-            raise RuntimeError('Missing or incompatible index manifest; run the index builder with the configured embedding provider/model')
+            raise RuntimeError('Incompatible index manifest; run the index builder with the configured embedding provider/model')
         return manifest['version']
     def cache_stats(self):
         with self._cache_lock:
@@ -189,17 +239,18 @@ class VectorDataSource(IDataSource):
                     'hit_rate': self._cache_hits / total if total else 0.0, 'entries': len(self._cache)}
     async def refresh_sparse_index(self):
         async with self._refresh_lock:
-            version = self._current_version()
+            version = await asyncio.to_thread(self._current_version)
             if self._bm25 is not None and version == self._cache_version:
                 return self._index_count
             snapshot = await asyncio.to_thread(self._reload_sparse, version)
             with self._cache_lock:
-                self._ids, self._texts, self._metadatas, self._bm25 = snapshot
+                self._ids, self._texts, self._metadatas, self._bm25, self._verified_clients = snapshot
                 self._index_count = len(self._ids)
                 self._cache.clear()
                 self._cache_version = version
             return self._index_count
     async def initialize(self, init_config: Dict[str, Any]=None) -> bool:
+        self._unavailable = False
         if not CHROMA_AVAILABLE or not self._validate_config():
             logger.error('Missing dependency or vector source not registered')
             return False
@@ -212,6 +263,9 @@ class VectorDataSource(IDataSource):
             self.config.config = settings
             self._embedding_identity = resolve_embedding_config(settings.get('embedding_provider'), settings.get('embedding_model'))
             await asyncio.to_thread(self._connect)
+            manifest = await asyncio.to_thread(self._read_current_manifest)
+            if (manifest.get('embedding_provider'), manifest.get('embedding_model')) != self._embedding_identity:
+                raise RuntimeError('Incompatible index embedding provider/model')
             self._embeddings = await asyncio.to_thread(create_embeddings, *self._embedding_identity)
             probe = await asyncio.to_thread(self._embeddings.embed_query, 'embedding dimension check')
             self._dimensions = len(probe)
@@ -221,18 +275,46 @@ class VectorDataSource(IDataSource):
             self._initialized = True
             logger.info('Vector source ready: %d docs, mode=%s, clients=%d', self._index_count, self._chroma_mode, len(self._clients))
             return True
+        except RetrievalUnavailable as exc:
+            self._initialized = False
+            self._unavailable = True
+            logger.info('Vector retrieval unavailable: %s', exc)
+            return False
         except Exception:
             self._initialized = False
             logger.exception('Vector source initialization failed')
             return False
-    def _choose_client(self):
+    def _client_order(self, verified):
         with self._rr_lock:
-            index = self._rr_index % len(self._clients)
+            indices = tuple(range(len(self._clients))) if verified is None else verified
+            start = self._rr_index % len(indices)
             self._rr_index += 1
-            self._route_counts[self._client_ports[index]] += 1
-        return self._clients[index]
+            return indices[start:] + indices[:start]
+    def _dense_search(self, vector, shards, version, candidates, where, lookup, metadatas, verified):
+        for index in self._client_order(verified):
+            client = self._clients[index]
+            with self._rr_lock:
+                self._route_counts[self._client_ports[index]] += 1
+            try:
+                dense_hits = []
+                for source in shards:
+                    col = client.get_collection(name=collection_name(COLLECTION_NAMES[source], version))
+                    count = col.count()
+                    if count == 0:
+                        continue
+                    result = col.query(query_embeddings=[vector], n_results=min(count, candidates), include=['distances'], **({'where': where} if where else {}))
+                    for doc_id, distance in zip(result['ids'][0], result['distances'][0]):
+                        if doc_id in lookup and metadata_matches(metadatas[lookup[doc_id]], where):
+                            dense_hits.append((float(distance), doc_id))
+                return dense_hits
+            except Exception as exc:
+                if self._chroma_mode != 'replica':
+                    raise
+                last_error = exc
+                logger.warning('Replica %s query failed; trying remaining replicas', self._client_ports[index])
+        raise RuntimeError('All verified read replicas failed') from last_error
     def _hybrid_search(self, question: str, k: int, where: Optional[dict], candidates: int, mode: str='hybrid', snapshot=None):
-        version, ids, texts, metadatas, bm25 = snapshot
+        version, ids, texts, metadatas, bm25, verified = snapshot
         if mode not in ('dense', 'sparse', 'hybrid'):
             raise ValueError(f'Unsupported retrieval mode: {mode}')
         if bm25 is None:
@@ -240,7 +322,6 @@ class VectorDataSource(IDataSource):
         query_tokens = tokenize(question)
         if not query_tokens:
             return []
-        client = self._choose_client()
         shards = _source_constraint(where)
         eligible = [i for i, meta in enumerate(metadatas) if meta.get('source_type') in shards and metadata_matches(meta, where)]
         lookup = {doc_id: i for i, doc_id in enumerate(ids)}
@@ -249,15 +330,7 @@ class VectorDataSource(IDataSource):
             vector = self._embeddings.embed_query(question)
             if len(vector) != self._dimensions:
                 raise RuntimeError('Query embedding dimensions changed')
-            dense_hits = []
-            for source in shards:
-                col = client.get_collection(name=collection_name(COLLECTION_NAMES[source], version))
-                if col.count() == 0:
-                    continue
-                result = col.query(query_embeddings=[vector], n_results=min(col.count(), candidates), include=['distances'], **({'where': where} if where else {}))
-                for doc_id, distance in zip(result['ids'][0], result['distances'][0]):
-                    if doc_id in lookup and metadata_matches(metadatas[lookup[doc_id]], where):
-                        dense_hits.append((float(distance), doc_id))
+            dense_hits = self._dense_search(vector, shards, version, candidates, where, lookup, metadatas, verified)
             dense_hits.sort(key=lambda x: (x[0], x[1]))
             dense_ids = list(dict.fromkeys((doc_id for _, doc_id in dense_hits)))[:candidates]
         scores = None
@@ -280,6 +353,8 @@ class VectorDataSource(IDataSource):
         return [{'content': texts[lookup[doc_id]], 'metadata': metadatas[lookup[doc_id]], 'source': 'vector_db', 'score': ranking_scores[doc_id], 'id': doc_id} for doc_id in selected]
     async def query(self, query: str, context: Dict[str, Any]=None, **kwargs) -> List[Dict[str, Any]]:
         if not self._initialized:
+            if self._unavailable:
+                return []
             raise RuntimeError('Vectorstore not initialized')
         try:
             settings = self.config.config or {}
@@ -293,22 +368,25 @@ class VectorDataSource(IDataSource):
             mode = kwargs.get('mode', 'hybrid')
             if where and len(where) > 1:
                 where = {'$and': [{key: value} for key, value in where.items()]}
-            if self._current_version() != self._cache_version:
+            if await asyncio.to_thread(self._current_version) != self._cache_version:
                 await self.refresh_sparse_index()
             key = (query.strip(), k, candidates, mode, json.dumps(where, sort_keys=True, default=str))
             with self._cache_lock:
                 version = self._cache_version
-                snapshot = (version, self._ids, self._texts, self._metadatas, self._bm25)
+                snapshot = (version, self._ids, self._texts, self._metadatas, self._bm25, self._verified_clients)
                 if self._cache_enabled and key in self._cache:
                     self._cache_hits += 1
                     return copy.deepcopy(self._cache[key])
                 if self._cache_enabled:
                     self._cache_misses += 1
             results = await asyncio.to_thread(self._hybrid_search, query, k, where, candidates, mode, snapshot)
+            current = await asyncio.to_thread(self._current_version) if self._cache_enabled else None
             with self._cache_lock:
-                if self._cache_enabled and self._cache_version == version and self._current_version() == version:
+                if self._cache_enabled and self._cache_version == version and current == version:
                     self._cache[key] = copy.deepcopy(results)
             return results
+        except RetrievalUnavailable:
+            return []
         except Exception:
             logger.exception('Vector query failed')
             raise
@@ -332,6 +410,9 @@ class VectorDataSource(IDataSource):
             self._cache.clear()
         self._embeddings = None
         self._cache_version = None
+        self._verified_clients = None
+        with self._manifest_lock:
+            self._manifest_stamp = self._manifest = None
         self._ids, self._texts, self._metadatas = ([], [], [])
         logger.info('Vector source closed')
     @property
@@ -341,6 +422,19 @@ def create_vector_data_source(config: Optional[DataSourceConfig]=None) -> Vector
     if config is None:
         config = DataSourceConfig(source_id='vector_db', source_type=DataSourceType.VECTOR_DB, priority=10)
     return VectorDataSource(config)
+def evaluation_rank(test, results):
+    field = 'source_key' if 'expected_source_keys' in test else 'parent_id'
+    key = 'expected_source_keys' if field == 'source_key' else 'expected_parent_keys'
+    if test.get('expected_source_type') == 'context' and field != 'source_key':
+        raise ValueError('Context evaluation requires passage-level source keys')
+    expected = test[key]
+    expected = {expected} if isinstance(expected, str) else set(expected)
+    if not expected:
+        raise ValueError('Evaluation expected keys cannot be empty')
+    return next((i for i, item in enumerate(results, 1)
+                 if item['metadata'].get(field) in expected), None)
+
+
 if __name__ == '__main__':
     async def main(benchmark=False, concurrency=5):
         path = Path(__file__).resolve().parent / 'evaluation_queries.json'
@@ -356,8 +450,6 @@ if __name__ == '__main__':
             hits = [0, 0, 0]
             mrr, latencies, compliant = (0.0, [], 0)
             for number, test in enumerate(tests, 1):
-                expected = test['expected_parent_keys']
-                expected = {expected} if isinstance(expected, str) else set(expected)
                 category = test.get('expected_source_type')
                 if filtered and (not category):
                     raise ValueError(f'Question {number}: missing expected_source_type')
@@ -367,7 +459,7 @@ if __name__ == '__main__':
                 latencies.append((time.perf_counter() - start) * 1000)
                 if filtered and results and all((item['metadata'].get('source_type') == category for item in results)):
                     compliant += 1
-                rank = next((i for i, item in enumerate(results, 1) if item['metadata'].get('parent_id') in expected), None)
+                rank = evaluation_rank(test, results)
                 if rank is not None:
                     hits[0] += rank <= 1
                     hits[1] += rank <= 3

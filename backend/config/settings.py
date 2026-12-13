@@ -64,7 +64,31 @@ class Settings(BaseSettings):
     tavily_api_key: Optional[str] = None
 
     # --- Zoe agent -----------------------------------------------------
-    zoe_vector_db_path: Optional[str] = None  # falls back to a computed default below
+    zoe_vector_db_path: Optional[str] = None
+
+    # --- Epic 3: Retrieval configuration --------------------------------
+    embedding_provider: str = "openrouter"
+    embedding_model: Optional[str] = None
+
+    zoe_chroma_mode: str = "local"
+    zoe_chroma_host: str = "localhost"
+    zoe_chroma_primary_port: int = 8020
+    zoe_chroma_read1_port: int = 8022
+    zoe_chroma_read2_port: int = 8023
+    zoe_chroma_read_ports: Optional[str] = None
+
+    zoe_retrieval_cache_enabled: bool = True
+    zoe_retrieval_cache_size: int = 1000
+
+    zoe_index_version_file: str = "agents/zoe/data/index_version.txt"
+    chroma_collection_name: str = "zoe_knowledge"
+
+    context_txt_path: str = "data/context.txt"
+    knowledge_json_path: str = "data/knowledge_base.json"
+    empathy_csv_path: str = "data/empathetic_dialogues_train.csv"
+
+    max_empathy_examples: int = 500
+    batch_index_size: int = 25
 
     # --- Keycloak / Auth -----------------------------------------------------
     keycloak_url: str = "http://localhost:8080"
@@ -143,10 +167,14 @@ class Settings(BaseSettings):
 
     @property
     def zoe_vector_db_path_resolved(self) -> str:
-        """Resolved path to Zoe's vector DB, matching the previous default in zoe_agent.py."""
-        if self.zoe_vector_db_path:
-            return self.zoe_vector_db_path
-        return str(_BACKEND_DIR / "data" / "zoe.sqlite3")
+        """Resolve Zoe's ChromaDB storage directory."""
+        path = Path(self.zoe_vector_db_path or "chroma_db").expanduser()
+        path = (_BACKEND_DIR / path).resolve()
+
+        if path.suffix.lower() == ".sqlite3":
+            path = path.parent
+
+        return str(path)
 
     def openai_provider_config(self) -> dict:
         """Convenience accessor matching the shape previously built inline in main.py's lifespan."""

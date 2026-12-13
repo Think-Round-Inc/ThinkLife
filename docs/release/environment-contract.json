@@ -54,7 +54,7 @@
                                                            },
                     "BATCH_INDEX_SIZE":  {
                                              "sources":  [
-                                                             "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                             "backend/config/settings.py"
                                                          ],
                                              "min":  1,
                                              "default":  "25",
@@ -63,23 +63,13 @@
                                          },
                     "CHROMA_COLLECTION_NAME":  {
                                                    "sources":  [
-                                                                   "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                                   "backend/config/settings.py"
                                                                ],
                                                    "default":  "zoe_knowledge",
                                                    "note":  "Legacy collection configuration.",
                                                    "type":  "string",
                                                    "required":  false
                                                },
-                    "CHROMA_DB_DIR":  {
-                                          "required":  false,
-                                          "type":  "string",
-                                          "sources":  [
-                                                          "backend/agents/zoe/utils/knowledge_index_builder.py",
-                                                          "backend/brain/data_sources/vector_db.py",
-                                                          "backend/plugins/zoe_agent.py"
-                                                      ],
-                                          "default":  "chroma_db"
-                                      },
                     "CHUNK_SIZE":  {
                                        "required":  false,
                                        "type":  "int",
@@ -119,8 +109,9 @@
                     "CONTEXT_TXT_PATH":  {
                                              "required":  false,
                                              "type":  "string",
+                                             "default": "data/context.txt",
                                              "sources":  [
-                                                             "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                             "backend/config/settings.py"
                                                          ]
                                          },
                     "CORS_ALLOW_ORIGINS":  {
@@ -133,7 +124,7 @@
                                            },
                     "EMBEDDING_MODEL":  {
                                             "sources":  [
-                                                            "backend/brain/data_sources/embedding_config.py"
+                                                            "backend/config/settings.py"
                                                         ],
                                             "note":  "Optional override. Default model depends on embedding provider.",
                                             "type":  "string",
@@ -141,7 +132,7 @@
                                         },
                     "EMBEDDING_PROVIDER":  {
                                                "sources":  [
-                                                               "backend/brain/data_sources/embedding_config.py"
+                                                               "backend/config/settings.py"
                                                            ],
                                                "default":  "openrouter",
                                                "note":  "Supported providers: openrouter, openai, huggingface.",
@@ -151,8 +142,9 @@
                     "EMPATHY_CSV_PATH":  {
                                              "required":  false,
                                              "type":  "string",
+                                             "default": "data/empathetic_dialogues_train.csv",
                                              "sources":  [
-                                                             "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                             "backend/config/settings.py"
                                                          ]
                                          },
                     "ENVIRONMENT":  {
@@ -218,8 +210,9 @@
                     "KNOWLEDGE_JSON_PATH":  {
                                                 "required":  false,
                                                 "type":  "string",
+                                                "default": "data/knowledge_base.json",
                                                 "sources":  [
-                                                                "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                                "backend/config/settings.py"
                                                             ]
                                             },
                     "LANGFUSE_HOST":  {
@@ -305,7 +298,7 @@
                                                  "required":  false,
                                                  "type":  "int",
                                                  "sources":  [
-                                                                 "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                                 "backend/config/settings.py"
                                                              ],
                                                  "min":  1,
                                                  "default":  "500"
@@ -346,8 +339,7 @@
                                                            "backend/evaluators/base.py",
                                                            "backend/evaluators/runner.py",
                                                            "backend/main.py",
-                                                           "backend/config/settings.py",
-                                                           "backend/brain/data_sources/embedding_config.py"
+                                                           "backend/config/settings.py"
                                                        ]
                                        },
                     "OPENAI_MAX_TOKENS":  {
@@ -384,8 +376,7 @@
                                                "required":  false,
                                                "type":  "string",
                                                "sources":  [
-                                                               "backend/config/settings.py",
-                                                               "backend/brain/data_sources/embedding_config.py"
+                                                               "backend/config/settings.py"
                                                            ]
                                            },
                     "PROVIDER_RETRY_BASE_DELAY_SECONDS":  {
@@ -452,9 +443,7 @@
                                                      },
                     "ZOE_CHROMA_HOST":  {
                                             "sources":  [
-                                                            "backend/agents/zoe/utils/knowledge_index_builder.py",
-                                                            "backend/brain/data_sources/vector_db.py",
-                                                            "backend/plugins/zoe_agent.py"
+                                                            "backend/config/settings.py"
                                                         ],
                                             "default":  "localhost",
                                             "type":  "string",
@@ -462,9 +451,7 @@
                                         },
                     "ZOE_CHROMA_MODE":  {
                                             "sources":  [
-                                                            "backend/agents/zoe/utils/knowledge_index_builder.py",
-                                                            "backend/brain/data_sources/vector_db.py",
-                                                            "backend/plugins/zoe_agent.py"
+                                                            "backend/config/settings.py"
                                                         ],
                                             "default":  "local",
                                             "note":  "Local persistent storage by default; replica mode is opt-in.",
@@ -474,7 +461,7 @@
                     "ZOE_CHROMA_PRIMARY_PORT":  {
                                                     "default":  "8020",
                                                     "sources":  [
-                                                                    "backend/agents/zoe/utils/knowledge_index_builder.py"
+                                                                    "backend/config/settings.py"
                                                                 ],
                                                     "min":  1,
                                                     "type":  "int",
@@ -483,8 +470,7 @@
                                                 },
                     "ZOE_CHROMA_READ_PORTS":  {
                                                   "sources":  [
-                                                                  "backend/agents/zoe/utils/knowledge_index_builder.py",
-                                                                  "backend/brain/data_sources/vector_db.py"
+                                                                  "backend/config/settings.py"
                                                               ],
                                                   "note":  "Optional comma-separated read replica ports.",
                                                   "type":  "string",
@@ -493,9 +479,7 @@
                     "ZOE_CHROMA_READ1_PORT":  {
                                                   "default":  "8022",
                                                   "sources":  [
-                                                                  "backend/agents/zoe/utils/knowledge_index_builder.py",
-                                                                  "backend/brain/data_sources/vector_db.py",
-                                                                  "backend/plugins/zoe_agent.py"
+                                                                 "backend/config/settings.py"
                                                               ],
                                                   "min":  1,
                                                   "type":  "int",
@@ -505,9 +489,7 @@
                     "ZOE_CHROMA_READ2_PORT":  {
                                                   "default":  "8023",
                                                   "sources":  [
-                                                                  "backend/agents/zoe/utils/knowledge_index_builder.py",
-                                                                  "backend/brain/data_sources/vector_db.py",
-                                                                  "backend/plugins/zoe_agent.py"
+                                                                  "backend/config/settings.py"
                                                               ],
                                                   "min":  1,
                                                   "type":  "int",
@@ -516,8 +498,7 @@
                                               },
                     "ZOE_INDEX_VERSION_FILE":  {
                                                    "sources":  [
-                                                                   "backend/agents/zoe/utils/knowledge_index_builder.py",
-                                                                   "backend/brain/data_sources/vector_db.py"
+                                                                   "backend/config/settings.py"
                                                                ],
                                                    "default":  "agents/zoe/data/index_version.txt",
                                                    "note":  "Base path for the active index manifest; storage mode suffix is appended.",
@@ -526,7 +507,7 @@
                                                },
                     "ZOE_RETRIEVAL_CACHE_ENABLED":  {
                                                         "sources":  [
-                                                                        "backend/brain/data_sources/vector_db.py"
+                                                                       "backend/config/settings.py"
                                                                     ],
                                                         "default":  "true",
                                                         "type":  "string",
@@ -534,7 +515,7 @@
                                                     },
                     "ZOE_RETRIEVAL_CACHE_SIZE":  {
                                                      "sources":  [
-                                                                     "backend/brain/data_sources/vector_db.py"
+                                                                     "backend/config/settings.py"
                                                                  ],
                                                      "min":  1,
                                                      "default":  "1000",
@@ -544,8 +525,8 @@
                     "ZOE_VECTOR_DB_PATH":  {
                                                "required":  false,
                                                "type":  "string",
+                                               "default": "chroma_db",
                                                "sources":  [
-                                                               "backend/plugins/zoe_agent.py",
                                                                "backend/config/settings.py"
                                                            ]
                                            }
