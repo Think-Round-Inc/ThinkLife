@@ -2,8 +2,9 @@
 Zoe Helpers - Utility functions for creating Brain requests
 """
 
-from typing import Dict, Any, Optional
-from brain.specs import UserContext, UserProfile, TraumaContext, ApplicationType
+from typing import Any, Dict, Optional
+
+from brain.specs import TraumaContext, UserContext, UserPreferences, UserProfile
 
 
 def create_user_context(
@@ -41,11 +42,20 @@ def create_user_context(
             healing_goals=[]
         )
     
+    preferences = UserPreferences()
+    supplied = (user_context or {}).get("preferences")
+    if isinstance(supplied, dict):
+        if isinstance(supplied.get("language"), str):
+            preferences.language = supplied["language"]
+        if supplied.get("communication_style") in ("formal", "casual", "empathetic"):
+            preferences.communication_style = supplied["communication_style"]
+
     return UserContext(
         user_id=user_id,
         session_id=session_id,
         is_authenticated=True,
         user_profile=user_profile,
+        preferences=preferences,
         trauma_context=trauma_context
     )
 

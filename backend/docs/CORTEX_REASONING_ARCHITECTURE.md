@@ -1,119 +1,45 @@
-# Cortex & Reasoning Architecture
+# Cortex planning and reasoning
 
-## Cortex (The Brain Core)
+## Where a request goes
 
-**Cortex** (`backend/brain/cortex/cortex.py`) is the orchestrator. It implements a **Two-Phase Execution Model**:
+A plugin supplies a `BrainRequest` and `AgentExecutionSpec` to `CortexFlow.process_agent_request`. Cortex checks the configured provider, enabled tools, authentication, rate limits and configured blocked words. The existing optimization strategy creates an `ExecutionPlan`. The workflow then gathers evidence, applies the shared template, runs pre-generation hooks, calls the provider and checks the draft.
 
-1.  **Phase 1: Planning** (Deciding *what* to do)
-2.  **Phase 2: Execution** (Doing it)
+See [US1.2 pattern selection](LANGCHAIN_AGENT_PATTERNS_THINKLIFE.md) and the [workflow contract](WORKFLOW_ENGINE.md) for the runtime sequence.
 
-### Responsibilities
+## Two independent settings
 
-*   **Singleton:** Initializes all subsystems (Reasoning, Workflow, Security).
-*   **Guardrails:** Checks Auth, Rate Limiting, and Content Safety *before* planning.
-*   **Estimation:** Predicts Cost and Latency using `CostEstimator` and `LatencyEstimator`.
-*   **Planning:** Creates an `ExecutionPlan`.
+| Execution strategy | What Cortex does |
+| --- | --- |
+| `direct` | Builds a plan with the plugin's original specifications. Skips the optional optimizer. |
+| `reasoned` | Requests optimized specifications, confidence, estimates and notes from `ReasoningEngine.optimize_execution_specs`. |
+| `adaptive` | Uses the optimizer result when it meets `reasoning_threshold` and otherwise keeps the plugin specifications. |
 
-### Planning Strategies
+The Feifan optimizer uses heuristics. Its current nominal planning confidence is 0.75. Cortex still checks reasoned and adaptive plans for an available provider, model, sensible estimates and a minimum planning confidence when optimization was applied. An unchanged specification is allowed. An optimizer exception may select a direct plan. The workflow's input and response checks still apply.
 
-Cortex supports three strategies, defined in `AgentExecutionSpec`:
+The agent selects a separate `reasoning_pattern` on `ProcessingSpec`. The default `plan_and_execute` follows the specified sources. The opt-in `react` and `self_ask` patterns are implemented in `brain/cortex/evidence.py`. They use strict JSON decisions scoped to vector lookup. Legacy free-text decision helpers in `reasoning_engine.py` are outside the US1.2 execution path.
 
-1.  **Direct (`_create_direct_plan`):**
-    *   **Fastest.** Uses the agent's specs exactly as provided.
-    *   No extra LLM calls.
-    *   Used for simple chat or well-defined tasks.
-
-2.  **Reasoned (`_create_reasoned_plan`):**
-    *   **Smart.** Calls `ReasoningEngine` to optimize the specs.
-    *   Can add/remove tools, change data sources, or refine the prompt.
-    *   Adds latency but improves quality for complex tasks.
-
-3.  **Adaptive (`_create_adaptive_plan`):**
-    *   **Balanced.** Calls `ReasoningEngine` but only uses the optimized plan if confidence is high.
-    *   Falls back to direct execution if reasoning is uncertain.
-
----
-
-## Reasoning Engine
-
-**Reasoning Engine** (`backend/brain/cortex/reasoning_engine.py`) is the "Pre-frontal Cortex". It uses an LLM to "think" about the request before acting.
-
-### Capabilities
-
-1.  **Optimize Specs:**
-    *   Input: Original `AgentExecutionSpec`, User Request, Context.
-    *   Output: `optimized_specs`, `confidence`, `notes`.
-    *   *Example:* User asks "What's the weather?". Reasoning adds `weather_tool` if not present.
-
-2.  **Tool Selection:**
-    *   Dynamically picks the best tools from the registry based on the query.
-
-3.  **Data Source Selection:**
-    *   Decides if Vector DB is needed or if the query is purely conversational.
-
-### Integration
-
-The Reasoning Engine is called *only* during the Planning Phase. It does not execute the final call.
+## Example for a plugin
 
 ```python
-# Cortex.py
-plan = await self.reasoning_engine.optimize_execution_specs(...)
+from brain.specs import AgentExecutionSpec, ProcessingSpec, ProviderSpec, ReasoningPattern
+
+specs = AgentExecutionSpec(
+    provider=ProviderSpec(provider_type="openai", model="gpt-4o-mini"),
+    processing=ProcessingSpec(
+        execution_strategy="adaptive",
+        reasoning_pattern=ReasoningPattern.PLAN_AND_EXECUTE,
+        max_iterations=2,
+        timeout_seconds=30.0,
+    ),
+    agent_metadata={"messages_context": {"system_prompt": "You are a helpful companion."}},
+)
 ```
 
-### Reasoning Validation
+Pass the specs and a typed request to `await cortex.process_agent_request(specs, request)`. Plugins can supply trusted prior turns in `messages_context.conversation_history`. The generic fallback uses `RequestContext.conversation_history`. Only one history source is projected. The plugin owns conversation storage and must scope any supplied history to its caller.
 
-Before workflow execution, Cortex validates the reasoning engine output to ensure quality:
+## Reading a result
 
-**Validation Checks:**
-1. Plan exists with valid specs
-2. Provider is specified (type and model)
-3. Reasoning confidence >= 0.3 (minimum threshold)
-4. Optimized specs differ from original (if reasoning was applied)
-5. Cost and latency estimates are non-negative
-
-**Validation Behavior:**
-- If valid: Proceeds to workflow execution
-- If invalid: Returns error response immediately, prevents execution
-- Logs validation failures at ERROR level
-
-**Example:**
-```python
-# cortex.py - After creating execution plan
-validation = self._validate_reasoning_output(plan, request)
-if not validation["valid"]:
-    return error_response(validation["issues"])
-```
-
-### Observability
-
-*   **Reasoning Steps:** All internal "thoughts" (LLM calls for reasoning) are traced in Langfuse.
-*   **Confidence Scores:** Returned metrics help tune the system (e.g., "I'm 90% sure we need search").
-*   **Validation Results:** Reasoning validation outcomes are logged for monitoring.
-
----
-
-## Relationship Diagram
-
-```
-User Request
-    ↓
-[Cortex]
-    ↓
-(Check Guardrails)
-    ↓
-(Strategy Check) --[Direct]--> [ExecutionPlan]
-        |                            ↓
-    [Reasoned/Adaptive]         [Workflow Engine]
-        ↓
-    [Reasoning Engine] --(LLM Call to Plan)--> [Optimized Specs]
-        ↓
-    [ExecutionPlan]
-        ↓
-    [Validate Reasoning Output] --[Invalid]--> Error Response
-        ↓ [Valid]
-    [Workflow Engine]
-        ↓
-    [Validate Response + Confidence Scoring]
-        ↓
-    [Response to Agent]
-```
+- `execution_plan.reasoning_applied` reports optimizer use. `execution_plan.confidence` belongs to planning.
+- `metadata.reasoning.pattern` identifies the evidence strategy. The remaining fields give the template version and memory counts.
+- `metadata.confidence_score` records the final draft quality score. Use `success` and `metadata.guardrails` to determine whether an answer was accepted.
+- Existing cost and latency estimates are planning estimates. Optional planner and retry calls can change actual usage.

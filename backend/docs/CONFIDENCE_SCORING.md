@@ -1,5 +1,7 @@
 # Confidence Scoring System
 
+> The US1.2 workflow now requires a strict numeric review and honors each agent’s attempt limit. See [current scoring and fallback behavior](WORKFLOW_ENGINE.md#quality-threshold-and-retries). The examples below describe the earlier implementation.
+
 ## Overview
 
 The ThinkLife Brain implements an intelligent **Confidence Scoring System** that automatically evaluates the quality and reliability of every AI-generated response. Each response receives a confidence score between **0.0 (no confidence) and 1.0 (complete confidence)**, allowing the system to make informed decisions about whether to accept, retry, or replace responses.

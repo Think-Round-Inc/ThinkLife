@@ -2,6 +2,7 @@
 Tavily Search Tool - Web search using Tavily API
 """
 
+import asyncio
 import os
 import logging
 from typing import Dict, Any
@@ -62,9 +63,10 @@ class TavilySearchTool(BaseTool):
             return ToolResult("TavilySearch", False, None, {}, "Client not initialized")
         
         try:
-            logger.info(f"Searching: {query}")
+            logger.info("Running configured search")
             
-            resp = self.client.search(
+            resp = await asyncio.to_thread(
+                self.client.search,
                 query=query,
                 max_results=max_results,
                 search_depth=search_depth,

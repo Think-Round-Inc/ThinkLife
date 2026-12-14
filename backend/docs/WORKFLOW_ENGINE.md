@@ -1,162 +1,90 @@
-# Workflow Engine Architecture
+# US1.2 · Response generation and validation
 
-## Overview
+The active paths are `/api/chat` and `/api/zoe/chat`. Both reach ZoeService, ZoeAgent, CortexFlow and WorkflowEngine. Other plugins that supply `AgentExecutionSpec` to `CortexFlow.process_agent_request` use the same workflow. Zoe's domain checks and the API's existing ACE restrictions still run upstream.
 
-The **Workflow Engine** (`backend/brain/cortex/workflow_engine.py`) is the execution arm of the Brain. It uses a **LangGraph-based state machine** to orchestrate the lifecycle of an LLM request.
-
-## Architecture
-
-The engine operates on a validation-enhanced loop:
-`Initialize` -> `Data Sources` -> `Tools` -> `Build Messages` -> `Call Provider` -> `Validate Response` -> `Finalize`
-
-If validation fails (confidence < 0.75), the engine loops back to `Build Messages` with feedback (max 5 attempts).
-
-### State Machine (LangGraph)
+## Execution order
 
 ```mermaid
-graph TD
-    Start((Start)) --> Initialize
-    Initialize --> Check{Need Data?}
-    
-    Check -->|Yes| QueryData[Query Data Sources]
-    Check -->|No| CheckTools{Need Tools?}
-    
-    QueryData --> CheckTools
-    
-    CheckTools -->|Yes| ExecTools[Execute Tools]
-    CheckTools -->|No| BuildMsg[Build Messages]
-    
-    ExecTools --> BuildMsg
-    BuildMsg --> CallLLM[Call Provider]
-    CallLLM --> Validate[Validate Response]
-    
-    Validate --> Decision{Confidence >= 0.75?}
-    Decision -->|Yes| Finalize
-    Decision -->|No| CheckAttempts{Attempts < 5?}
-    
-    CheckAttempts -->|Yes| BuildMsg
-    CheckAttempts -->|No| Finalize
-    
-    Finalize --> End((End))
+flowchart TD
+    A["Request checks"] -->|Pass| B["Gather approved evidence once"]
+    A -->|Deny| F["Safe fallback"]
+    B --> C["Build reasoning template"]
+    C --> D{"Pre-generation checks"}
+    D -->|Deny or error| F
+    D -->|Pass| E["Generate draft"]
+    E --> G{"Output policy"}
+    G -->|Block| F
+    G -->|Pass or warning| H{"Quality review"}
+    H -->|Low score and budget left| C
+    H -->|Exhausted or invalid| F
+    H -->|Pass| I["Finalize and commit one turn"]
 ```
 
-### Key Components
+LangGraph uses four nodes, `prepare`, `generate`, `validate_response` and `finalize`. The sequential fallback calls the same functions. A graph error ends the request safely. The engine never replays a failed graph through a second executor.
 
-1.  **WorkflowState (`TypedDict`):**
-    *   Stores the entire context of the execution (request, specs, results, errors, history).
-    *   Tracks validation state: `confidence_score`, `validation_attempts`, `max_validation_runs`, `is_validated`, `validation_feedback`.
-    *   Passed between all nodes in the graph.
+## One response template
 
-2.  **WorkflowEngine Class:**
-    *   **`execute_plan`:** Entry point. Takes an `ExecutionPlan` and runs the graph.
-    *   **Nodes:**
-        *   `_query_data_sources_node`: Fetches data from Vector DB, etc.
-        *   `_execute_tools_node`: Runs MCP tools.
-        *   `_build_messages_node`: Constructs the final prompt (System + Context + User + Retry Feedback if applicable).
-        *   `_call_provider_node`: Invokes the LLM (OpenAI, etc.).
-        *   `_validate_response_node`: Calculates confidence score and validates response quality.
-        *   `_finalize_node`: Replaces low confidence responses with fallback if needed.
+`brain/specs/reasoning_specs.py` defines the immutable `ReasoningTemplate` version `thinklife.reasoning.v1`. The workflow builds it on each attempt. The contract separates the job to do from the data available for doing it.
 
-3.  **Provider Registry:**
-    *   The engine dynamically loads the correct provider (e.g., `OpenAIProvider`) based on `specs.provider`.
+| Field | Source and treatment |
+| --- | --- |
+| `pattern` | Server-selected enum. Maps to a fixed synthesis instruction. |
+| `objective` | The canonical `BrainRequest.message` is placed last. A stale plugin `current_message` cannot replace it. |
+| `persona` | Plugin system prompt, combined with common safety and answer instructions. Maximum 16,000 characters. |
+| `history` | Up to five complete user/assistant pairs. Only those two roles are allowed. |
+| `recall` | Up to two relevant older user statements, with duplicates removed. |
+| `preferences` | Language and communication style only. |
+| `evidence` | Up to five distinct text excerpts, each at most 1,200 characters. Raw result metadata and error text are excluded. |
+| `require_evidence` | A server switch that makes at least one usable excerpt mandatory. |
+| `retry` | Selects fixed improvement guidance. Rejected drafts and free-form reviewer feedback stay out of the next prompt. |
 
-## Integration
+The LCEL chain in `brain/cortex/generation.py` uses `RunnableLambda(validate) | ChatPromptTemplate | RunnableLambda(_provider_messages) | RunnableLambda(generate)`. The workflow awaits `chain.ainvoke(template)`. History uses a messages placeholder. A separate user-level JSON message labels contextual data as untrusted. Provider adapters see standard system, user and assistant roles. Resources close in `finally` blocks or an async exit stack. Generation stays non-streaming so the policy check can review the full draft.
 
-### Input: `ExecutionPlan`
-The engine receives a fully formed plan from Cortex. It does **not** decide *what* to do, only *how* to execute it.
+## Memory boundaries
+
+ZoeService shares the plugin's ZoeCore. The plugin commits one complete pair after a successful review and Zoe's final formatting. A redirect, refusal by a hook, unavailable provider, rejected draft or fallback adds no pair. Clearing or evicting a conversation invalidates its in-flight writes.
+
+- The process-local key is the session ID, owner and application. Up to 256 sessions remain resident. At most 50 messages are kept per session. Each stored message is limited to 10,000 characters. Idle entries expire after 30 minutes and are removed on the next store access. The least recently used session is evicted when capacity is reached.
+- Recent history contributes at most 10 messages of 1,200 characters each. Older user statements are ranked by distinct overlapping terms. Chinese text uses adjacent character pairs. A tie favors the newest statement. This is lexical recall, so paraphrases can be missed.
+- Preferences and document excerpts are rebuilt per request. The template excludes raw profile fields, account identifiers, tokens and numeric ACE scores. The existing domain safety logic may still choose a more supportive persona. Text volunteered in a message remains conversational data. Pattern filters cannot detect every personal detail.
+- `enable_conversation_memory=False` disables Zoe history reads and writes, including recall. `enable_context_enhancement=False` leaves only recent conversation and the current request alongside the system instructions. It disables retrieval, tool execution, older recall and preferences. ReAct and Self-Ask require enhancement.
+- A restart clears memory. Multiple workers each have their own store. A shared store would need matching ownership, expiry, clear and pending-write semantics before scaling a conversation across workers.
+
+Both history routes use the same owner and application as the chat routes. For a guest who supplied `user_id`, include the same query parameter on `GET /api/zoe/sessions/{id}/history` and `DELETE /api/zoe/sessions/{id}`. For the healing room include `application=healing-rooms`. Defaults are `anonymous` and `chatbot`. A middleware account ID takes precedence over a guest ID. Guest identifiers separate conversations but do not prove identity. Treat session IDs as private and enforce authenticated ownership before exposing private history through a public deployment.
+
+## Gates and failure behavior
+
+| Point | Check | Failure behavior |
+| --- | --- | --- |
+| Before retrieval | User and rate checks in Cortex, then nonempty input, 10,000-character bound, configured pattern, session alignment and positive budget. The input gate also rejects known banned, degenerate and instruction-echo patterns. | No generation. Invalid input reaches neither vector search nor the planner. |
+| During context assembly | Discard unsafe pairs, untrusted roles, unsafe excerpts and raw result metadata. Verify planner actions before querying. | Unsafe data is omitted. Invalid planner actions terminate the request. |
+| Before each final answer call | Validate the persona, objective and evidence requirement. Run all registered hooks in order. | A denial, exception or non-true return prevents the answer provider call. No raw prompt fallback exists. |
+| Before scoring | Apply `PolicyValidator` with the retrieved text. | BLOCK returns the policy fallback immediately. WARN records the policy name. Blocked drafts never reach the quality model. |
+| Before delivery | Apply basic quality rules plus a strict numeric model review. | Low scores retry within budget. Malformed scores, exceptions, timeouts and exhaustion return a safe failure. |
+
+A custom gate accepts the immutable template and returns a boolean or an awaitable boolean. For example, this optional server policy requires two distinct excerpts for a comparison. Register it at startup before handling traffic.
 
 ```python
-class ExecutionPlan:
-    optimized_specs: AgentExecutionSpec  # What to run
-    reasoning_notes: Dict                # Why we are running it
-    # ...
+from brain.cortex import get_workflow_engine
+from brain.specs import ReasoningPattern, ReasoningTemplate
+
+def comparison_gate(template: ReasoningTemplate) -> bool:
+    return template.pattern != ReasoningPattern.SELF_ASK or len(template.evidence) >= 2
+
+engine = get_workflow_engine()
+engine.pre_generation_hooks = (*engine.pre_generation_hooks, comparison_gate)
 ```
 
-### Output: `Dict`
-Returns a standardized result dictionary:
+These hooks run before each final answer attempt, after optional planning and retrieval. The earlier request gate protects those preliminary calls. Built-in policy checks apply on all strategies.
 
-```python
-{
-    "success": True,
-    "content": "Hello world...",
-    "confidence": 0.85,  # Confidence score (0.0-1.0)
-    "execution_id": "uuid...",
-    "status": "completed",
-    "metadata": {
-        "execution_steps": ["initialize", "build_messages", "call_provider", "validate_response", "finalize"],
-        "confidence_score": 0.85,
-        "validation_attempts": 1,
-        "errors": [],
-        "duration_seconds": 1.2
-    },
-    "execution_plan": {...} # The plan that was executed
-}
-```
+### Quality threshold and retries
 
-## Validation & Confidence Scoring
+The reviewer receives the request, last exchange, evidence and candidate answer as data. It must return one line matching `SCORE: N`, where N is an integer from 0 to 100. The existing weighted quality score is `0.5 × 0.3 + (N / 100) × 0.7`. The acceptance threshold of 0.75 therefore requires N of at least 86. A score of 85 yields 0.745 and a score of 86 yields 0.752. The score guides retry decisions. It cannot establish that an answer is factually correct.
 
-### Overview
-The workflow engine includes an automatic validation loop that evaluates every LLM response before finalization.
+An agent gets at most `min(max_iterations, 5)` generation attempts. Zoe sets two attempts and a 30-second workflow timeout. Its optional search rounds are bounded separately. The timeout cancels awaited operations. Already running synchronous SDK work in a worker thread can finish later.
 
-### Confidence Calculation
-Each response receives a confidence score (0.0-1.0) calculated through:
+### Response contract
 
-1. **Rule-Based Checks (30% weight)**
-   - Length validation (minimum 10 characters)
-   - Word count check (minimum 3 words)
-   - Error pattern detection (refusals, apologies)
-   - Pass all checks: base score 0.5
+Successful calls preserve `success`, `content`, `execution_id`, `status`, `confidence` and `metadata`. An optional retrieval failure may produce `completed_with_errors` with a validated answer. A blocked or exhausted call returns `success=false` with safe text. The legacy API maps the text to `response`. Domain redirects remain separate canned responses.
 
-2. **LLM Validation (70% weight)**
-   - Relevance: 0-25 points
-   - Helpfulness: 0-25 points
-   - Accuracy: 0-25 points
-   - Completeness: 0-25 points
-   - Total: 0-100 points normalized to 0.0-1.0
-
-3. **Final Score**
-   ```python
-   final_confidence = (rule_based_score × 0.3) + (llm_score × 0.7)
-   ```
-
-### Decision Logic
-
-```python
-if confidence >= 0.75:
-    # Accept and finalize
-    return response
-elif validation_attempts < 5:
-    # Retry with feedback
-    loop_back_to_build_messages()
-else:
-    # Max attempts reached, use fallback
-    replace_with_fallback_response()
-```
-
-### Retry Mechanism
-When confidence is below threshold:
-- Validation feedback is captured from LLM evaluation
-- Feedback is injected into system prompt for next attempt
-- Response is regenerated with improvement guidance
-- Process repeats up to 5 times total
-
-### Low Confidence Handling
-After max attempts with confidence < 0.75:
-- Brain replaces response with generic fallback message
-- Agent (e.g., Zoe) receives low confidence score
-- Agent can use context-aware fallback instead of brain's generic message
-
-## Observability
-
-Every step is decorated with `@observe` (Langfuse) to track:
-*   Inputs/Outputs of each node.
-*   Confidence scores and validation attempts.
-*   Latency of data fetching vs LLM generation vs validation.
-*   Full error stacks if failure occurs.
-
-## Extending
-
-To add a new step (e.g., "Safety Check Node"):
-1.  Define `_safety_check_node` method.
-2.  Add it to the graph in `_build_graph`: `workflow.add_node("safety_check", self._safety_check_node)`.
-3.  Update edges to route through it.
+Inspect `metadata.reasoning` for pattern, version and counts, `metadata.guardrails` for the verdict, fallback flag and failed policy names, and `metadata.execution_steps` for stage order. The workflow retains only status and confidence for the last 256 executions. Cortex and workflow Langfuse decorators suppress input and output capture. Review any independently configured provider or LangChain telemetry separately before using sensitive data.

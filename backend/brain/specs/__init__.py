@@ -36,7 +36,7 @@ from .workflow_specs import (
 )
 
 # Reasoning specs
-from .reasoning_specs import ReasoningContext
+from .reasoning_specs import ReasoningContext, ReasoningPattern, ReasoningTemplate
 
 # Agent specs
 from .agent_specs import (
@@ -73,7 +73,7 @@ __all__ = [
     "WorkflowStatus", "WorkflowType", "WorkflowStep", "ProcessingSpec", "WorkflowExecution", "ExecutionPlan",
     
     # Reasoning
-    "ReasoningContext",
+    "ReasoningContext", "ReasoningPattern", "ReasoningTemplate",
     
     # Agent
     "AgentCapability", "PluginStatus",

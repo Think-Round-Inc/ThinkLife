@@ -121,7 +121,7 @@ class CortexFlow:
         if not self._initialized:
             await self.initialize()
     
-    @observe(name="cortex_process_agent_request")
+    @observe(name="cortex_process_agent_request", capture_input=False, capture_output=False)
     async def process_agent_request(
         self,
         agent_specs: AgentExecutionSpec,
@@ -176,7 +176,10 @@ class CortexFlow:
             # Convert context safely
             from dataclasses import asdict
             ctx_dict = asdict(request.user_context) if hasattr(request.user_context, '__dataclass_fields__') else dict(request.user_context)
-            token = ctx_dict.get("token") or (request.metadata.dict().get("token") if request.metadata else None)
+            metadata = request.metadata
+            token = ctx_dict.get("token") or (
+                metadata.get("token") if isinstance(metadata, dict) else getattr(metadata, "token", None)
+            )
             
             auth_result = self.security_manager.validate_user(ctx_dict, token=token)
             if not auth_result["valid"]:
@@ -185,6 +188,12 @@ class CortexFlow:
             if not self.security_manager.check_rate_limit(request.user_context.user_id, ctx_dict):
                 return self._create_error_response("Rate limit exceeded", start_time)
             
+            # A sensitive topic by itself does not violate the configured word policy.
+            if self.security_manager.blocked_words and isinstance(request.message, str):
+                flags = self.security_manager.filter_content(request.message).get("flags", [])
+                if any(flag.startswith("blocked:") for flag in flags):
+                    return self._create_error_response("Input restricted by policy", start_time)
+
             # 3. Planning
             strategy = agent_specs.processing.execution_strategy if agent_specs.processing else "direct"
             
@@ -220,8 +229,8 @@ class CortexFlow:
             return result
             
         except Exception as e:
-            logger.exception("Error processing agent request")
-            return self._create_error_response(f"Internal error: {str(e)}", start_time)
+            logger.warning("Agent request failed (%s)", type(e).__name__)
+            return self._create_error_response("Unable to process request", start_time)
 
     def _create_error_response(self, message: str, start_time: float) -> Dict[str, Any]:
         """Helper to create consistent error responses"""
@@ -232,7 +241,7 @@ class CortexFlow:
             "processing_time": time.time() - start_time
         }
 
-    @observe(name="cortex_create_execution_plan")
+    @observe(name="cortex_create_execution_plan", capture_input=False, capture_output=False)
     async def create_execution_plan(
         self,
         agent_specs: AgentExecutionSpec,
@@ -252,7 +261,7 @@ class CortexFlow:
             logger.warning(f"Unknown execution strategy: {strategy}, using direct")
             return self._create_direct_plan(agent_specs)
     
-    @observe(name="cortex_create_direct_plan")
+    @observe(name="cortex_create_direct_plan", capture_input=False, capture_output=False)
     def _create_direct_plan(self, agent_specs: AgentExecutionSpec) -> ExecutionPlan:
         estimates = self._get_estimates(agent_specs)
         return ExecutionPlan(
@@ -265,7 +274,7 @@ class CortexFlow:
             estimated_latency=estimates["latency"]
         )
     
-    @observe(name="cortex_create_reasoned_plan")
+    @observe(name="cortex_create_reasoned_plan", capture_input=False, capture_output=False)
     async def _create_reasoned_plan(
         self,
         agent_specs: AgentExecutionSpec,
@@ -291,7 +300,7 @@ class CortexFlow:
             logger.warning(f"Reasoning failed, falling back to direct: {e}")
             return self._create_direct_plan(agent_specs)
     
-    @observe(name="cortex_create_adaptive_plan")
+    @observe(name="cortex_create_adaptive_plan", capture_input=False, capture_output=False)
     async def _create_adaptive_plan(
         self,
         agent_specs: AgentExecutionSpec,
@@ -440,7 +449,7 @@ class CortexFlow:
             logger.error(f"Reasoning validation error: {e}")
             return {"valid": False, "issues": [f"Validation error: {str(e)}"]}
     
-    @observe(name="cortex_execute_plan")
+    @observe(name="cortex_execute_plan", capture_input=False, capture_output=False)
     async def execute_plan(
         self,
         plan: ExecutionPlan,
@@ -456,7 +465,7 @@ class CortexFlow:
             logger.error(f"Execution failed: {e}")
             raise
     
-    @observe(name="cortex_execute_agent_request")
+    @observe(name="cortex_execute_agent_request", capture_input=False, capture_output=False)
     async def execute_agent_request(
         self,
         plan: ExecutionPlan,

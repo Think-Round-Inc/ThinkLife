@@ -42,7 +42,7 @@ def env_references():
                 locations.append(rel)
     # Provider credentials are looked up through key_map rather than a literal getenv.
     for name in ('ANTHROPIC_API_KEY', 'GEMINI_API_KEY'):
-        refs['backend'][name] = ['backend/brain/cortex/workflow_engine.py (dynamic key_map)']
+        refs['backend'][name] = ['backend/brain/cortex/generation.py (provider key lookup)']
     return refs
 
 

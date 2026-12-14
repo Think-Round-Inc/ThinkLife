@@ -11,10 +11,10 @@ LLM calls go through: Plugin - CortexFlow - WorkflowEngine - Provider
 """
 
 import logging
-from typing import Dict, Optional, Any, List
+from typing import Dict, Optional, Any, List, Union
 
 from .personality import ZoePersonality
-from .conversation_manager import ZoeConversationManager
+from .conversation_manager import ConversationKey, ZoeConversationManager
 
 logger = logging.getLogger(__name__)
 
@@ -40,15 +40,21 @@ class ZoeCore:
         
         logger.info("ZoeCore initialized")
     
-    def prepare_context(self, message: str, user_context: Dict[str, Any], session_id: str) -> Dict[str, Any]:
+    def prepare_context(
+        self, message: str, user_context: Dict[str, Any], session_id: str, *,
+        history: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         """
         Prepare context for building prompts
         
         Returns dict with user info, conversation history, safety requirements
         """
-        # Get conversation history
-        history = self.conversation_manager.get_conversation_history(session_id)
-        
+        if history is None:
+            key = ConversationKey(
+                session_id, user_context.get("user_id", "anonymous"), user_context.get("application", "chatbot")
+            )
+            history = self.conversation_manager.get_conversation_history(key)
+
         context = {
             "user_id": user_context.get("user_id", "anonymous"),
             "session_id": session_id,
@@ -149,7 +155,7 @@ class ZoeCore:
             content=assistant_response
         )
     
-    def clear_conversation(self, session_id: str) -> bool:
+    def clear_conversation(self, session_id: Union[str, ConversationKey]) -> bool:
         """Clear conversation history"""
         return self.conversation_manager.clear_conversation(session_id)
     
@@ -182,6 +188,17 @@ class ZoeCore:
             self.conversation_manager.conversations.clear()
         logger.info("ZoeCore shutdown complete")
     
+    def get_redirect_info(self, message: str) -> Optional[Dict[str, Any]]:
+        """Check domain safety independently of any prior conversational memory."""
+        if not self.personality.is_off_topic_request(message):
+            return None
+        harmful = self.personality._is_harmful_request(message.lower())
+        return {
+            "should_redirect": True,
+            "response": self.personality.get_redirect_response(is_harmful=harmful),
+            "is_harmful": harmful,
+        }
+
     def create_brain_request(
         self,
         message: str,
@@ -213,19 +230,8 @@ class ZoeCore:
         # Get conversation length
         conversation_length = 0
         if session_id:
-            history = self.conversation_manager.get_conversation_history(session_id)
+            history = self.conversation_manager.get_conversation_history(ConversationKey(session_id, user_id, application))
             conversation_length = len(history)
-        
-        # Check if message needs redirection (safety check)
-        redirect_info = None
-        if self.personality.is_off_topic_request(message):
-            is_harmful = self.personality._is_harmful_request(message.lower())
-            redirect_response = self.personality.get_redirect_response(is_harmful=is_harmful)
-            redirect_info = {
-                "should_redirect": True,
-                "response": redirect_response,
-                "is_harmful": is_harmful
-            }
         
         return {
             "message": message,
@@ -237,7 +243,7 @@ class ZoeCore:
                 **(user_context or {})
             },
             "session_id": session_id,
-            "redirect_info": redirect_info,
+            "redirect_info": self.get_redirect_info(message),
             "metadata": {
                 "source": "zoe",
                 "personality_mode": "empathetic_companion",
@@ -246,6 +252,6 @@ class ZoeCore:
             }
         }
     
-    def get_conversation_history(self, session_id: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+    def get_conversation_history(self, session_id: Union[str, ConversationKey], limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """Get conversation history for a session"""
         return self.conversation_manager.get_conversation_history(session_id, limit)

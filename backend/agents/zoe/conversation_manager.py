@@ -1,171 +1,129 @@
-"""
-Zoe Conversation Manager
+"""Process-local conversation storage shared by ZoeService and its plugin."""
 
-Simple conversation history storage.
-Uses unified session_id from brain's session management.
-No session lifecycle management - sessions are managed by brain.
-"""
-
+import time
 import uuid
-import logging
-from typing import Dict, List, Optional, Any
+from collections import OrderedDict
+from copy import deepcopy
+from dataclasses import dataclass, field
 from datetime import datetime
-from dataclasses import dataclass
+from typing import Any, Dict, List, NamedTuple, Optional, Union
 
-logger = logging.getLogger(__name__)
+
+class ConversationKey(NamedTuple):
+    session_id: str
+    user_id: str = "anonymous"
+    application: str = "chatbot"
 
 
 @dataclass
 class ConversationMessage:
-    """Represents a single message in a conversation"""
     id: str
-    role: str  # 'user' or 'assistant'
+    role: str
     content: str
     timestamp: datetime
     metadata: Optional[Dict[str, Any]] = None
 
 
+@dataclass
+class _Conversation:
+    last_used: float
+    messages: List[ConversationMessage] = field(default_factory=list)
+
+
 class ZoeConversationManager:
-    """
-    Simple conversation history manager for Zoe AI Companion
-    
-    Features:
-    - Conversation history storage by session_id
-    - Message history tracking
-    - No session lifecycle management (handled by brain)
-    
-    Uses unified session_id from brain's session management system.
-    """
-    
-    def __init__(self):
-        # Simple storage: session_id -> list of messages
-        self.conversations: Dict[str, List[ConversationMessage]] = {}
-        
-        # Configuration
+    """Bounded, session-scoped memory. A bare session ID selects the anonymous chatbot scope."""
+
+    def __init__(self, max_sessions=256, idle_seconds=1800, clock=time.monotonic):
+        if max_sessions < 1 or idle_seconds <= 0:
+            raise ValueError("Conversation limits must be positive")
+        self.max_sessions = max_sessions
+        self.idle_seconds = idle_seconds
+        self.clock = clock
         self.max_message_history = 50
-        
-        logger.info("Zoe Conversation Manager initialized")
-    
-    def add_message(
-        self, 
-        session_id: str, 
-        role: str, 
-        content: str,
-        metadata: Optional[Dict[str, Any]] = None
-    ) -> bool:
-        """
-        Add a message to the conversation history
-        
-        Args:
-            session_id: Session identifier (from brain's unified session)
-            role: 'user' or 'assistant'
-            content: Message content
-            metadata: Optional message metadata
-            
-        Returns:
-            bool: Success status
-        """
-        if not session_id:
-            logger.warning("No session_id provided, cannot store message")
+        self.conversations = OrderedDict()
+
+    @staticmethod
+    def _key(session_id: Union[str, ConversationKey]) -> ConversationKey:
+        return session_id if isinstance(session_id, ConversationKey) else ConversationKey(session_id)
+
+    def _get(self, session_id, create=False):
+        key = self._key(session_id)
+        if not all(isinstance(value, str) and value.strip() for value in key):
+            return None
+        now = self.clock()
+        while self.conversations:
+            oldest = next(iter(self.conversations.values()))
+            if now - oldest.last_used < self.idle_seconds:
+                break
+            self.conversations.popitem(last=False)
+        conversation = self.conversations.get(key)
+        if conversation is None and create:
+            if len(self.conversations) >= self.max_sessions:
+                self.conversations.popitem(last=False)
+            conversation = self.conversations[key] = _Conversation(now)
+        if conversation is not None:
+            conversation.last_used = now
+            self.conversations.move_to_end(key)
+        return conversation
+
+    def begin_turn(self, key):
+        """A clear, expiry or eviction invalidates pending writes for the old conversation."""
+        return self._get(key, create=True)
+
+    def commit_turn(self, key, turn, question: str, answer: str) -> bool:
+        if turn is None or self._get(key) is not turn:
             return False
-        
-        # Initialize conversation if needed
-        if session_id not in self.conversations:
-            self.conversations[session_id] = []
-        
-        # Create message
-        message = ConversationMessage(
-            id=str(uuid.uuid4()),
-            role=role,
-            content=content,
-            timestamp=datetime.now(),
-            metadata=metadata or {}
-        )
-        
-        # Add to conversation
-        self.conversations[session_id].append(message)
-        
-        # Limit message history
-        if len(self.conversations[session_id]) > self.max_message_history:
-            # Keep only the most recent messages
-            self.conversations[session_id] = self.conversations[session_id][-self.max_message_history:]
-        
-        logger.debug(f"Added {role} message to conversation {session_id}")
+        if not all(isinstance(text, str) and text.strip() for text in (question, answer)):
+            return False
+        # Build the complete pair before modifying shared state.
+        pair = [
+            ConversationMessage(str(uuid.uuid4()), role, text[:10000], datetime.now(), {})
+            for role, text in (("user", question), ("assistant", answer))
+        ]
+        turn.messages.extend(pair)
+        del turn.messages[: -self.max_message_history]
         return True
-    
-    def get_conversation_history(
-        self, 
-        session_id: str, 
-        limit: Optional[int] = None
-    ) -> List[Dict[str, Any]]:
-        """
-        Get conversation history for a session
-        
-        Args:
-            session_id: Session identifier
-            limit: Maximum number of messages to return
-            
-        Returns:
-            List of message dictionaries
-        """
-        if not session_id or session_id not in self.conversations:
+
+    def add_message(self, session_id, role: str, content: str, metadata=None) -> bool:
+        if role not in ("user", "assistant") or not isinstance(content, str) or not content.strip():
+            return False
+        conversation = self._get(session_id, create=True)
+        if conversation is None:
+            return False
+        message = ConversationMessage(
+            str(uuid.uuid4()), role, content[:10000], datetime.now(), deepcopy(metadata or {})
+        )
+        conversation.messages.append(message)
+        del conversation.messages[: -self.max_message_history]
+        return True
+
+    def get_conversation_history(self, session_id, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        conversation = self._get(session_id)
+        if not conversation or (limit is not None and limit <= 0):
             return []
-        
-        messages = self.conversations[session_id]
-        if limit:
-            messages = messages[-limit:]
-        
+        messages = conversation.messages[-limit:] if limit else conversation.messages
         return [
             {
                 "id": msg.id,
                 "role": msg.role,
                 "content": msg.content,
                 "timestamp": msg.timestamp.isoformat(),
-                "metadata": msg.metadata
+                "metadata": deepcopy(msg.metadata),
             }
             for msg in messages
         ]
-    
-    def clear_conversation(self, session_id: str) -> bool:
-        """
-        Clear conversation history for a session
-        
-        Args:
-            session_id: Session identifier
-            
-        Returns:
-            bool: Success status
-        """
-        if session_id in self.conversations:
-            del self.conversations[session_id]
-            logger.info(f"Cleared conversation history for session {session_id}")
-            return True
-        return False
-    
-    def get_context_for_ai(self, session_id: str) -> Dict[str, Any]:
-        """
-        Get formatted context for AI processing
-        
-        Returns context suitable for Brain/OpenAI processing
-        """
-        if not session_id or session_id not in self.conversations:
+
+    def clear_conversation(self, session_id) -> bool:
+        return self.conversations.pop(self._key(session_id), None) is not None
+
+    def get_context_for_ai(self, session_id) -> Dict[str, Any]:
+        history = self.get_conversation_history(session_id)
+        if not history:
             return {}
-        
-        # Get recent conversation history (last 10 messages for AI context)
-        messages = self.conversations[session_id]
-        recent_messages = messages[-10:] if messages else []
-        
-        conversation_history = [
-            {
-                "role": msg.role,
-                "content": msg.content,
-                "timestamp": msg.timestamp.isoformat()
-            }
-            for msg in recent_messages
-        ]
-        
         return {
-            "conversation_history": conversation_history,
-            "session_id": session_id,
-            "conversation_length": len(messages),
+            "conversation_history": [
+                {k: message[k] for k in ("role", "content", "timestamp")} for message in history[-10:]
+            ],
+            "session_id": self._key(session_id).session_id,
+            "conversation_length": len(history),
         }

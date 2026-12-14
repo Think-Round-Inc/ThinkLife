@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 
+from .reasoning_specs import ReasoningPattern
+
 
 class WorkflowStatus(str, Enum):
     """Status of workflow execution"""
@@ -74,6 +76,8 @@ class ProcessingSpec:
     eval: bool = False  # Enable evaluation when True
     
     custom_processing: Dict[str, Any] = field(default_factory=dict)
+    reasoning_pattern: ReasoningPattern = ReasoningPattern.PLAN_AND_EXECUTE
+    require_evidence: bool = False
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary"""
@@ -87,7 +91,9 @@ class ProcessingSpec:
             "execution_strategy": self.execution_strategy,
             "reasoning_threshold": self.reasoning_threshold,
             "eval": self.eval,
-            **self.custom_processing
+            **self.custom_processing,
+            "reasoning_pattern": ReasoningPattern(self.reasoning_pattern).value,
+            "require_evidence": self.require_evidence,
         }
 
 

@@ -2,6 +2,7 @@
 Vector Database Data Source - Integration with vector databases for semantic search
 """
 
+import asyncio
 import logging
 import os
 from typing import Dict, Any, List, Optional
@@ -110,12 +111,14 @@ class VectorDataSource(IDataSource):
             
             coll_name = self.config.config.get("collection_name", "default_collection")
             if db_path:
-                try:
-                    colls = client.list_collections()
-                    if colls: coll_name = colls[0].name
-                except Exception:
-                    pass
-            
+                # Never substitute another agent's collection when the configured one is missing.
+                collections = {getattr(item, "name", item) for item in client.list_collections()}
+                if "collection_name" not in self.config.config and len(collections) == 1:
+                    coll_name = next(iter(collections))
+                if coll_name not in collections:
+                    logger.warning("Configured vector collection is unavailable")
+                    return None
+
             return Chroma(
                 client=client,
                 collection_name=coll_name,
@@ -149,7 +152,7 @@ class VectorDataSource(IDataSource):
             k = kwargs.get("k", self.config.config.get("k", 5))
             filter_crit = kwargs.get("filter") or (context.get("filter") if context else None)
             
-            docs = self.vectorstore.similarity_search(query, k=k, filter=filter_crit)
+            docs = await asyncio.to_thread(self.vectorstore.similarity_search, query, k=k, filter=filter_crit)
             
             return [{
                     "content": doc.page_content,

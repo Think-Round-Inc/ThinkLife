@@ -2,6 +2,18 @@
 
 The central AI orchestration system for the ThinkLife platform, featuring a plugin-based architecture and trauma-informed design.
 
+## US1.2 structured agent reasoning
+
+Start with the [pattern comparison](docs/LANGCHAIN_AGENT_PATTERNS_THINKLIFE.md) and the
+[response contract](docs/WORKFLOW_ENGINE.md). Run these commands from the repository root in a Python virtual environment.
+
+```bash
+python -m pip install -r backend/requirements.txt pytest
+python -m pytest -q backend/tests
+```
+
+The offline suite exercises both chat routes, LCEL, LangGraph, the sequential fallback and an in-memory Chroma index. It uses controlled model responses. A live chat needs the provider credentials described in the local setup guide.
+
 ## Overview
 
 The ThinkLife Brain is a generalized AI system that manages all AI operations across the platform. It provides:

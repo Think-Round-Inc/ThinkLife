@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 from brain import CortexFlow
 from agents.zoe import ZoeService
 from agents.zoe.tts_service import tts_service
-from middleware.keycloak_auth import KeycloakAuthMiddleware, get_user_context, extract_token_from_header, extract_token_from_cookie, get_user_id
+from middleware.keycloak_auth import KeycloakAuthMiddleware, get_user_context, extract_token_from_header, extract_token_from_cookie
 from brain.guardrails import SessionManager
 
 # Global instances
@@ -262,6 +262,20 @@ async def get_session(session_id: str):
 
 
 # Zoe API
+def _zoe_owner(request: Request, guest_id: str = "anonymous") -> str:
+    """Keep middleware identities separate from client-supplied guest identifiers."""
+    context = get_user_context(request) if request else {}
+    if context.get("user_id"):
+        return f"account:{context['user_id']}"
+    if not isinstance(guest_id, str) or not guest_id.strip() or len(guest_id) > 256:
+        raise HTTPException(400, "Invalid user ID")
+    return f"guest:{guest_id}"
+
+
+def _zoe_application(context):
+    return "healing-rooms" if context.get("application") == "healing-rooms" else "chatbot"
+
+
 @app.post("/api/zoe/chat")
 async def zoe_chat_endpoint(
     request: Dict[str, Any], 
@@ -270,10 +284,9 @@ async def zoe_chat_endpoint(
 ):
     try:
         kc_context = get_user_context(http_request) if http_request else {}
-        kc_uid = get_user_id(http_request) if http_request else None
         
         msg = request.get("message", "")
-        uid = kc_uid or request.get("user_id", "anonymous")
+        uid = _zoe_owner(http_request, request.get("user_id") or "anonymous")
         sid = request.get("session_id")
         ctx = {**request.get("user_context", {}), **kc_context}
 
@@ -284,26 +297,36 @@ async def zoe_chat_endpoint(
         if len(msg) > 10000: raise HTTPException(400, "Message too long")
 
         return await zoe.process_message(
-            message=msg, user_id=uid, session_id=sid, user_context=ctx, application="chatbot"
+            message=msg, user_id=uid, session_id=sid, user_context=ctx, application=_zoe_application(ctx)
         )
-    except Exception as e:
-        logger.exception("Zoe chat error")
-        raise HTTPException(500, str(e))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Zoe chat failed (%s)", type(exc).__name__)
+        raise HTTPException(500, "Chat unavailable") from None
 
 
 @app.get("/api/zoe/sessions/{session_id}/history")
-async def get_zoe_session_history(session_id: str, zoe: ZoeService = Depends(get_zoe)):
+async def get_zoe_session_history(
+    session_id: str, http_request: Request, zoe: ZoeService = Depends(get_zoe),
+    user_id: str = "anonymous", application: str = "chatbot",
+):
     return {
         "success": True, 
-        "history": zoe.get_conversation_history(session_id),
+        "history": zoe.get_conversation_history(
+            session_id, user_id=_zoe_owner(http_request, user_id), application=application
+        ),
         "session_id": session_id,
         "timestamp": datetime.now().isoformat()
     }
 
 
 @app.delete("/api/zoe/sessions/{session_id}")
-async def end_zoe_session(session_id: str, zoe: ZoeService = Depends(get_zoe)):
-    zoe.clear_conversation(session_id)
+async def end_zoe_session(
+    session_id: str, http_request: Request, zoe: ZoeService = Depends(get_zoe),
+    user_id: str = "anonymous", application: str = "chatbot",
+):
+    zoe.clear_conversation(session_id, user_id=_zoe_owner(http_request, user_id), application=application)
     return {"success": True, "message": "History cleared", "session_id": session_id, "timestamp": datetime.now().isoformat()}
 
 
@@ -314,10 +337,12 @@ async def get_zoe_health(zoe: ZoeService = Depends(get_zoe)):
 
 # Legacy / App Endpoints
 @app.post("/api/chat")
-async def legacy_chat_endpoint(request: Dict[str, Any], zoe: ZoeService = Depends(get_zoe)):
+async def legacy_chat_endpoint(
+    request: Dict[str, Any], http_request: Request, zoe: ZoeService = Depends(get_zoe),
+):
     try:
         msg = request.get("message", "")
-        uid = request.get("user_id", "anonymous")
+        uid = _zoe_owner(http_request, request.get("user_id") or "anonymous")
         sid = request.get("session_id")
         ctx = request.get("user_context", {})
 
@@ -326,7 +351,7 @@ async def legacy_chat_endpoint(request: Dict[str, Any], zoe: ZoeService = Depend
 
         if not msg.strip(): return {"success": False, "error": "No message"}
         
-        res = await zoe.process_message(msg, uid, sid, ctx, "chatbot")
+        res = await zoe.process_message(msg, uid, sid, ctx, _zoe_application(ctx))
         
         audio = None
         if (ctx.get("avatar_mode") or ctx.get("test_tts")) and res.get("success"):
@@ -340,9 +365,11 @@ async def legacy_chat_endpoint(request: Dict[str, Any], zoe: ZoeService = Depend
             "audio_data": audio,
             "timestamp": datetime.now().isoformat()
         }
-    except Exception as e:
-        logger.exception("Legacy chat error")
-        return {"success": False, "error": str(e), "response": "Technical error"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Legacy chat failed (%s)", type(exc).__name__)
+        return {"success": False, "error": "Processing failed", "response": "Technical error"}
 
 
 # Generic App Handlers

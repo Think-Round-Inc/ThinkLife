@@ -1,250 +1,84 @@
-# ThinkLife: LangChain/LangGraph Agent Pattern Prototype and Orchestration
+# US1.2 · Choosing a reasoning pattern for ThinkLife
 
-## 1) What ThinkLife already has (baseline)
+**Decision.** Use a fixed Plan-and-Execute workflow for Zoe's ordinary conversation. A follow-up such as “Can we keep talking about my walk?” needs recent context and a safe answer. An additional planning model call gives that turn another opportunity to fail. Use bounded ReAct when a search result should change the next lookup. Use extractive Self-Ask for a question with several independently searchable parts.
 
-ThinkLife already implements a strong **plan-then-execute orchestration** using `CortexFlow` + `WorkflowEngine` (LangGraph state machine) + plugin agents.
+## What changed on Feifan
 
-### Core flow in code
+The base revision was `5ae99f26835a1ce538a92dafb4f649cfa3fbfa0f`. Cortex already built an `ExecutionPlan` and LangGraph ran it. The original tool node returned placeholder text, message construction differed for plugins and generic agents, and low-quality output could be marked validated after exhausting retries. ZoeService and ZoeAgent kept separate histories. US1.2 keeps Cortex's plan interface and runs one response contract through both execution paths.
 
-```python
-# backend/brain/cortex/cortex.py
-strategy = agent_specs.processing.execution_strategy if agent_specs.processing else "direct"
+## Decision matrix
 
-if strategy in ["reasoned", "adaptive"]:
-    plan = await self.create_execution_plan(agent_specs, request)
-    validation = self._validate_reasoning_output(plan, request)
-    result = await self.execute_plan(plan, request)
-else:
-    plan = ExecutionPlan(...)
-    result = await self.execute_agent_request(plan, request)
-```
+| Pattern | How it works in this implementation | A good fit | Main risk and limit |
+| --- | --- | --- | --- |
+| **Plan-and-Execute** | Cortex supplies an explicit plan. The executor reads enabled sources, prepares context, generates and validates. | Routine conversation, known retrieval paths and tasks with predictable checks. | A fixed plan may miss a useful follow-up. A required source can be enforced with `require_evidence`. |
+| **ReAct** | An optional planner selects one vector lookup or finishes. The next decision sees the returned excerpts. | A first search reveals a narrower resource name or a useful follow-up term. | Each decision costs a model call. Only lookup and finish are allowed. Repeated queries stop the loop. |
+| **Self-Ask** | One planner request produces distinct subquestions. The best available excerpt for each becomes an extractive subanswer for final synthesis. | Comparing two resources or combining separately indexed facts. | Decomposition can miss a dependency. Retrieval rank alone cannot establish truth. Missing excerpts contribute no evidence. |
 
-Source: `backend/brain/cortex/cortex.py:189`
+The optional modes operate within an agent's approved vector sources. They cannot select providers, change filters, invoke arbitrary functions or configure web searches. Their decisions stay within the request. There is no requirement to generate or expose a private reasoning transcript.
 
-```python
-# backend/brain/cortex/workflow_engine.py
-workflow.add_node("initialize", self._initialize_node)
-workflow.add_node("query_data_sources", self._query_data_sources_node)
-workflow.add_node("execute_tools", self._execute_tools_node)
-workflow.add_node("build_messages", self._build_messages_node)
-workflow.add_node("call_provider", self._call_provider_node)
-workflow.add_node("validate_response", self._validate_response_node)
-workflow.add_node("finalize", self._finalize_node)
-```
+## Reproducible comparison
 
-Source: `backend/brain/cortex/workflow_engine.py:79`
+The following are call counts for the checked-in offline scenarios, with a successful first answer. The table excludes embedding requests, SDK retries and fixed tools. These counts measure orchestration overhead. They do not measure latency, billing, clinical outcomes or answer accuracy.
 
-This means ThinkLife is closest today to **Plan-and-Execute** (with validation/retry loop), not a full ReAct or Self-Ask implementation yet.
+| Scenario in `tests/test_us12_reasoning.py` | Planning calls | Retrieval queries | Answer calls | Quality calls | Total model calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `test_real_vector_adapter_with_offline_documents` | 0 | 1 | 1 | 1 | 2 |
+| `test_react_observes_then_finishes` | 2 | 1 | 1 | 1 | 4 |
+| `test_self_ask_extracts_then_synthesizes` | 1 | 2 | 1 | 1 | 3 |
 
----
+A quality retry rebuilds and validates the response template. It reuses the gathered evidence. It adds one generation call and at most one quality call, with no second retrieval or tool execution. A policy block skips the judge.
 
-## 2) Pattern 1: ReAct (Reason + Act)
+## Configure a pattern
 
-## What it is
-ReAct alternates between:
-1. reasoning about next action,
-2. executing a tool/data action,
-3. observing result,
-4. repeating until final answer.
+The two settings answer different questions.
 
-## What ThinkLife already has for ReAct
-ThinkLife has reusable pieces:
+| Setting | Values | Effect |
+| --- | --- | --- |
+| `ProcessingSpec.execution_strategy` | `direct`, `reasoned`, `adaptive` | Chooses whether Cortex runs its existing specification optimizer. |
+| `ProcessingSpec.reasoning_pattern` | `plan_and_execute`, `react`, `self_ask` | Chooses the evidence gathering and synthesis behavior inside the selected plan. |
+
+Zoe retains `direct` with `plan_and_execute`. Its optimizer flag `execution_plan.reasoning_applied` can therefore be false while `metadata.reasoning.pattern` is `plan_and_execute`. Every strategy still goes through the validation gates.
+
+Set an option on the server when constructing the service. The HTTP body cannot select a pattern, supply system messages or disable checks.
 
 ```python
-# backend/brain/cortex/reasoning_engine.py
-async def decide_next_step(...):
-    ...
-    return self._parse_decision(response.get("content", ""))
-```
+from agents.zoe import ZoeService
 
-Source: `backend/brain/cortex/reasoning_engine.py:35`
-
-```python
-def _parse_decision(self, llm_response: str) -> Dict[str, Any]:
-    if "tool" in resp: return {"action": "use_tool", ...}
-    if "data" in resp or "search" in resp: return {"action": "query_data", ...}
-    if "complete" in resp or "done" in resp: return {"action": "complete", ...}
-```
-
-Source: `backend/brain/cortex/reasoning_engine.py:145`
-
-## Current gap
-`WorkflowEngine` tool execution is currently placeholder:
-
-```python
-# backend/brain/cortex/workflow_engine.py
-results.append({
-    "tool": tool.name,
-    "status": "executed",
-    "result": "Tool execution placeholder"
+default_service = ZoeService()
+research_service = ZoeService(agent_settings={
+    "reasoning_pattern": "react",
+    "require_evidence": True,
+})
+comparison_service = ZoeService(agent_settings={
+    "reasoning_pattern": "self_ask",
+    "require_evidence": True,
 })
 ```
 
-Source: `backend/brain/cortex/workflow_engine.py:342`
+Call `await service.initialize()` for the selected service before use and `await service.shutdown()` at application shutdown. The two optional patterns need an initialized vector source. The default path can serve conversational requests when the index is unavailable. For knowledge-dependent use, enable `require_evidence` to stop answer generation when no usable excerpt survives. An excerpt can still be irrelevant or incomplete.
 
-So ReAct is not yet fully closed-loop in production.
+The server selects the index directory through `ZOE_VECTOR_DB_PATH`. Zoe requests `zoe_knowledge` explicitly. If an existing, approved index was built under Chroma’s older default name, specify `ZoeService(agent_settings={"vector_collection": "langchain"})`. The reader never silently substitutes another collection for a requested one.
 
-## Production multi-agent use case
-- **Best for**: dynamic retrieval/search-heavy tasks where agent must iteratively decide next step (research, support triage, incident investigation).
-- **In ThinkLife**: a “Research Agent” could repeatedly query Tavily + vector DB until confidence is acceptable, then handoff final result to a “Care Response Agent.”
+### Example decisions
 
----
+A ReAct planner may emit `{"action":"lookup","query":"quiet group activities"}` followed by `{"action":"finish"}`. A Self-Ask planner may emit `{"questions":["When does the art group meet?","Is registration required?"]}`. The workflow rejects unexpected actions, extra fields, empty queries, duplicate subquestions and over-budget lists. The query limit is 300 characters. The plan can use up to `min(max_iterations, 3)` lookup rounds. Each round queries each enabled vector source at most once.
 
-## 3) Pattern 2: Plan-and-Execute
+A fixed tool is a separate server decision. Only an enabled, registered tool with an explicit `ToolSpec.required_params["query"]` runs. Zoe declares no tools. Never put private chat data into a search tool's configuration.
 
-## What it is
-Two-phase architecture:
-1. create plan,
-2. execute plan deterministically.
+## How to review it
 
-## ThinkLife implementation (already strong)
+From the repository root after installing the backend dependencies and pytest, run the following.
 
-```python
-# backend/brain/specs/workflow_specs.py
-execution_strategy: str = "direct"  # direct | reasoned | adaptive
-reasoning_threshold: float = 0.7
+```bash
+python -m pytest -q backend/tests/test_us12_reasoning.py -k "react or self_ask or real_vector_adapter"
+python -m pytest -q backend/tests/test_us12_zoe.py
 ```
 
-Source: `backend/brain/specs/workflow_specs.py:70`
+Review [the workflow and validation contract](WORKFLOW_ENGINE.md) and [Cortex planning](CORTEX_REASONING_ARCHITECTURE.md) for integration details. The older PDF, HTML and RTF prototype exports in this directory describe the pre-US1.2 architecture.
 
-```python
-# backend/brain/cortex/cortex.py
-if strategy == "reasoned":
-    return await self._create_reasoned_plan(agent_specs, request)
-elif strategy == "adaptive":
-    return await self._create_adaptive_plan(agent_specs, request)
-```
+## Design references
 
-Source: `backend/brain/cortex/cortex.py:244`
-
-```python
-# backend/brain/cortex/cortex.py
-confidence = reasoning_result.get("confidence", 0.0)
-threshold = agent_specs.processing.reasoning_threshold
-if confidence >= threshold:
-    return ExecutionPlan(...optimized_specs=reasoning_result["optimized_specs"]...)
-else:
-    return ExecutionPlan(...optimized_specs=agent_specs...)
-```
-
-Source: `backend/brain/cortex/cortex.py:307`
-
-## Why this is production-friendly
-- Explicit plan object with confidence/cost/latency (`ExecutionPlan`).
-- Reasoning output validation before execution.
-- Stable execution graph with retries and confidence thresholding.
-
-```python
-# backend/brain/cortex/workflow_engine.py
-if confidence >= 0.75:
-    state["is_validated"] = True
-else:
-    state["is_validated"] = False
-```
-
-Source: `backend/brain/cortex/workflow_engine.py:548`
-
-## Production multi-agent use case
-- **Best for**: regulated/high-safety systems where explainability and predictable stages matter.
-- **In ThinkLife**: planner agent chooses retrieval/provider/settings; domain agents (Zoe-like) execute according to plan with guardrails.
-
----
-
-## 4) Pattern 3: Self-Ask
-
-## What it is
-Self-Ask decomposes one user question into sub-questions, answers each sub-question (possibly with tools), then synthesizes final answer.
-
-## ThinkLife pieces that can support Self-Ask
-- Iterative refinement hooks:
-
-```python
-# backend/brain/cortex/reasoning_engine.py
-async def refine_plan(...):
-    # continue / try different tools / conclude
-```
-
-Source: `backend/brain/cortex/reasoning_engine.py:98`
-
-- Validation-driven retry loop:
-
-```python
-# backend/brain/cortex/workflow_engine.py
-while True:
-    state = await self._build_messages_node(state)
-    state = await self._call_provider_node(state)
-    state = await self._validate_response_node(state)
-    route = self._route_after_validation(state)
-    if route == "finalize":
-        break
-```
-
-Source: `backend/brain/cortex/workflow_engine.py:241`
-
-## Current gap
-No explicit `subquestions[]` state in `WorkflowState` yet, and no dedicated “decompose -> solve -> synthesize” nodes.
-
-## Production multi-agent use case
-- **Best for**: complex advisory questions requiring decomposition (e.g., “Compare treatment options, risks, and practical steps for my context”).
-- **In ThinkLife**: one “Decomposer Agent” can create sub-questions, specialist agents answer each, and a synthesis agent produces trauma-informed final output.
-
----
-
-## 5) LangChain/LangGraph usage in ThinkLife right now
-
-ThinkLife uses LangChain primarily in retrieval/indexing and LangGraph for orchestration:
-
-```python
-# backend/brain/data_sources/vector_db.py
-from langchain_chroma import Chroma
-from langchain_openai import OpenAIEmbeddings
-...
-docs = self.vectorstore.similarity_search(query, k=k, filter=filter_crit)
-```
-
-Source: `backend/brain/data_sources/vector_db.py:19`
-
-```python
-# backend/agents/zoe/utils/knowledge_index_builder.py
-from langchain.schema import Document
-from langchain_chroma import Chroma
-from langchain_openai import OpenAIEmbeddings
-...
-Chroma.from_documents(documents=all_docs, embedding=embeddings, persist_directory=CHROMA_DB_DIR)
-```
-
-Source: `backend/agents/zoe/utils/knowledge_index_builder.py:7`
-
-```python
-# backend/brain/cortex/workflow_engine.py
-from langgraph.graph import StateGraph, END
-workflow = StateGraph(WorkflowState)
-```
-
-Source: `backend/brain/cortex/workflow_engine.py:74`
-
----
-
-## 6) Practical recommendation for ThinkLife roadmap
-
-1. Keep **Plan-and-Execute** as default for safety-critical flows (already production-ready shape).
-2. Add **ReAct mode** for research/ops agents by wiring real tool execution in `_execute_tools_node`.
-3. Add **Self-Ask mode** by extending `WorkflowState` with `subquestions`, adding nodes:
-   - `decompose_question`
-   - `answer_subquestion`
-   - `synthesize_answer`
-4. Use `adaptive` planning strategy as default in new agents to combine speed + robustness.
-
----
-
-## 7) Important code-level observation
-
-Zoe currently sets:
-
-```python
-processing=ProcessingSpec(... execution_strategy="direct", eval=True)
-```
-
-Source: `backend/plugins/zoe_agent.py:106`
-
-So Zoe bypasses reasoning optimization today. For pilot rollout of advanced orchestration, switch selected agent/plugin configs to `execution_strategy="adaptive"` first.
+- [Yao et al., ReAct](https://arxiv.org/abs/2210.03629) describes interleaving decisions and observations.
+- [LangChain, Plan-and-Execute Agents](https://www.langchain.com/blog/planning-agents) describes separating planning from execution.
+- [Press et al., Measuring and Narrowing the Compositionality Gap in Language Models](https://arxiv.org/abs/2210.03350) introduces Self-Ask with follow-up questions and retrieval.
+- [LangChain RunnableSequence](https://reference.langchain.com/python/langchain-core/runnables/base/RunnableSequence) and [short-term memory](https://docs.langchain.com/oss/python/langchain/short-term-memory) cover composition and thread-local context.

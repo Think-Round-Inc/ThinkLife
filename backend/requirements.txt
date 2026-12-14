@@ -4,6 +4,7 @@ pydantic
 python-dotenv
 openai
 langchain
+langchain-core>=0.3,<2
 langchain-openai
 langchain-chroma
 langgraph

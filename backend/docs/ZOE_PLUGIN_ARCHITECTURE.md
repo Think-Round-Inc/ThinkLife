@@ -1,5 +1,7 @@
 # Zoe Plugin Architecture - Ultra Lightweight
 
+> US1.2 makes the Zoe plugin the sole writer of approved conversation turns. ZoeService now shares its core. See [the current memory contract](WORKFLOW_ENGINE.md#memory-boundaries). The examples below describe the earlier plugin.
+
 ## Simplified Plugin Design
 
 The Zoe plugin is **ultra-lightweight** - it only contains LLM request specifications and invokes cortex for processing.
