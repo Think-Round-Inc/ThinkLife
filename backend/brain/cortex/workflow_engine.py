@@ -4,6 +4,7 @@ Executes agent requests using providers, tools, and data sources in a generalize
 """
 
 import asyncio
+import json
 import logging
 import time
 import uuid
@@ -22,7 +23,7 @@ except ImportError:
         return decorator
 
 from ..specs import WorkflowStatus
-from ..lifecycle import managed_provider, managed_data_source, DEFAULT_TOOL_TIMEOUT_SECONDS
+from ..lifecycle import managed_provider, DEFAULT_TOOL_TIMEOUT_SECONDS
 from ..resilience import run_tool_with_retry
 from config import settings
 from ..guardrails.policy_validator import PolicyValidator
@@ -87,10 +88,16 @@ class WorkflowEngine:
 
         self._executions_lock = asyncio.Lock()
         self._max_tracked_executions = 500
+        self._vector_sources: Dict[str, Any] = {}
+        self._vector_source_lock = asyncio.Lock()
+        self._vector_failures: Dict[str, tuple] = {}
+        self._vector_failure_cooldown = 30.0
+        self._vector_sources_closing = False
 
         self.provider_semaphore = asyncio.Semaphore(settings.max_concurrent_provider_calls)
     
     async def initialize(self):
+        self._vector_sources_closing = False
         self._initialized = True
         self._build_graph()
         logger.info("Workflow Engine initialized")
@@ -409,12 +416,52 @@ class WorkflowEngine:
         state["execution_steps"].append("initialize")
         return state
     
+    async def _get_vector_source(self, source_config: Dict[str, Any]):
+        """Initialize once per retrieval configuration and reuse across requests."""
+        from ..data_sources import create_vector_data_source, DataSourceConfig
+        from ..specs import DataSourceType
+
+        config = dict(source_config)
+        config.pop("filter", None)
+        key = json.dumps(config, sort_keys=True)
+        async with self._vector_source_lock:
+            if self._vector_sources_closing:
+                raise RuntimeError("Workflow vector sources are shutting down")
+            failure = self._vector_failures.get(key)
+            if failure is not None:
+                retry_at, unavailable = failure
+                if time.monotonic() < retry_at:
+                    if unavailable:
+                        return None
+                    raise RuntimeError("Vector source startup cooldown active")
+                self._vector_failures.pop(key, None)
+            if key not in self._vector_sources:
+                source = create_vector_data_source(DataSourceConfig(
+                    source_id="vector_db", source_type=DataSourceType.VECTOR_DB, config=config
+                ))
+                try:
+                    if not await source.initialize(config):
+                        if getattr(source, "_unavailable", False):
+                            await source.close()
+                            self._vector_failures[key] = (time.monotonic() + self._vector_failure_cooldown, True)
+                            return None
+                        raise RuntimeError("Vector source initialization failed; see retrieval logs")
+                except BaseException as exc:
+                    if isinstance(exc, Exception):
+                        self._vector_failures[key] = (time.monotonic() + self._vector_failure_cooldown, False)
+                    try:
+                        await source.close()
+                    except Exception:
+                        logger.exception("Failed to close partially initialized vector source")
+                    raise
+                self._vector_sources[key] = source
+            return self._vector_sources[key]
+
     async def _query_one_data_source(self, ds_spec, state: WorkflowState) -> Dict[str, Any]:
         """
-        Query a single data source and return its result dict. 
+        Query a single data source and return its result dict.
         """
-        from ..data_sources import get_data_source_registry, create_vector_data_source, DataSourceConfig
-        from ..specs import DataSourceType
+        from ..data_sources import get_data_source_registry
 
         registry = get_data_source_registry()
         request = state["request"]
@@ -426,21 +473,16 @@ class WorkflowEngine:
                 if not registry.check_data_source_available("vector_db"):
                     return {"source": source_name, "error": "Not available", "_soft_unavailable": True}
 
-                config = DataSourceConfig(
-                    source_id="vector_db",
-                    source_type=DataSourceType.VECTOR_DB,
-                    config=ds_spec.config or {}
+                config = ds_spec.config or {}
+                source = await self._get_vector_source(config)
+                if source is None:
+                    return {"source": source_name, "results": [], "count": 0}
+                query_res = await source.query(
+                    query=ds_spec.query or request.message,
+                    context={"filter": config.get("filter")},
+                    k=ds_spec.limit or 5
                 )
-                vector_source = create_vector_data_source(config)
-                init_config = ds_spec.config or {}
-
-                async with managed_data_source(vector_source, init_config) as source:
-                    query_res = await source.query(
-                        query=ds_spec.query or request.message,
-                        context={"filter": ds_spec.config.get("filter")},
-                        k=ds_spec.limit or 5
-                    )
-                    return {"source": source_name, "results": query_res, "count": len(query_res)}
+                return {"source": source_name, "results": query_res, "count": len(query_res)}
 
             return {"source": source_name, "error": "Unsupported data source type", "_soft_unavailable": True}
 
@@ -500,7 +542,7 @@ class WorkflowEngine:
     
     async def _execute_one_tool(self, tool_spec, state: WorkflowState) -> Dict[str, Any]:
         """
-        Run a single tool and return its result dict. 
+        Run a single tool and return its result dict.
         """
         from ..tools import get_tool_registry, create_tool
         registry = get_tool_registry()
@@ -511,7 +553,6 @@ class WorkflowEngine:
         try:
             tool_instance = create_tool(tool_spec.name, tool_spec.config)
         except (ValueError, ImportError) as e:
-            
             logger.warning(f"Tool '{tool_spec.name}' available but not runnable: {e}")
             return {"tool": tool_spec.name, "error": "Not available"}
 
@@ -1064,6 +1105,16 @@ If score >= 75, the response is acceptable. Below 75, it needs improvement."""
         return "User Context:\n" + "\n".join(f"- {l}" for l in lines) if lines else ""
 
     async def shutdown(self):
+        # Application shutdown must drain active requests before closing shared sources.
+        async with self._vector_source_lock:
+            self._vector_sources_closing = True
+            for source in self._vector_sources.values():
+                try:
+                    await source.close()
+                except Exception:
+                    logger.exception("Failed to close vector source")
+            self._vector_sources.clear()
+            self._vector_failures.clear()
         logger.info("Workflow Engine shutdown")
 
 # Singleton

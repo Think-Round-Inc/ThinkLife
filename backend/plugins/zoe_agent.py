@@ -83,7 +83,16 @@ class ZoeAgent(IStreamingAgent):
             "current_message": request.message
         }
         
-        db_path = settings.zoe_vector_db_path_resolved
+        chroma_mode = settings.zoe_chroma_mode.strip().lower()
+        retrieval_config = {"chroma_mode": chroma_mode}
+        if chroma_mode == "local":
+            retrieval_config["persist_directory"] = settings.zoe_vector_db_path_resolved
+        elif chroma_mode == "replica":
+            retrieval_config.update({
+                "chroma_host": settings.zoe_chroma_host,
+                "read1_port": settings.zoe_chroma_read1_port,
+                "read2_port": settings.zoe_chroma_read2_port
+            })
         provider, model = settings.default_llm()
         # penalties are OpenAI-API params; openrouter is OpenAI-compatible
         extra = {"presence_penalty": 0.1, "frequency_penalty": 0.1} if provider in ("openai", "openrouter") else {}
@@ -95,7 +104,7 @@ class ZoeAgent(IStreamingAgent):
                     query=request.message,
                     limit=5,
                     enabled=True,
-                    config={"collection_name": "zoe_knowledge", "db_path": db_path}
+                    config=retrieval_config
                 ),
             ],
             provider=ProviderSpec(
