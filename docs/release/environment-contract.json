@@ -441,6 +441,53 @@
                                                                          "backend/config/settings.py"
                                                                      ]
                                                      },
+                    "WORKFLOW_CHECKPOINTER":  {
+                                                  "required":  false,
+                                                  "type":  "string",
+                                                  "default":  "memory",
+                                                  "sources":  [
+                                                                  "backend/config/settings.py"
+                                                              ]
+                                              },
+                    "WORKFLOW_CHECKPOINT_MAX_AGE_HOURS":  {
+                                                              "required":  false,
+                                                              "type":  "float",
+                                                              "default":  "24",
+                                                              "min":  0,
+                                                              "sources":  [
+                                                                              "backend/config/settings.py"
+                                                                          ]
+                                                          },
+                    "WORKFLOW_CHECKPOINT_PATH":  {
+                                                     "required":  false,
+                                                     "type":  "string",
+                                                     "sources":  [
+                                                                     "backend/config/settings.py"
+                                                                 ]
+                                                 },
+                    "WORKFLOW_FALLBACK_PROVIDERS":  {
+                                                        "required":  false,
+                                                        "type":  "string",
+                                                        "sources":  [
+                                                                        "backend/config/settings.py"
+                                                                    ]
+                                                    },
+                    "WORKFLOW_KEEP_COMPLETED_CHECKPOINTS":  {
+                                                                "required":  false,
+                                                                "type":  "string",
+                                                                "default":  "false",
+                                                                "sources":  [
+                                                                                "backend/config/settings.py"
+                                                                            ]
+                                                            },
+                    "WORKFLOW_LLM_VALIDATION":  {
+                                                    "required":  false,
+                                                    "type":  "string",
+                                                    "default":  "true",
+                                                    "sources":  [
+                                                                    "backend/config/settings.py"
+                                                                ]
+                                                },
                     "ZOE_CHROMA_HOST":  {
                                             "sources":  [
                                                             "backend/config/settings.py"
@@ -496,6 +543,13 @@
                                                   "required":  false,
                                                   "max":  65535
                                               },
+                    "ZOE_FALLBACK_PROVIDERS":  {
+                                                   "required":  false,
+                                                   "type":  "string",
+                                                   "sources":  [
+                                                                   "backend/config/settings.py"
+                                                               ]
+                                               },
                     "ZOE_INDEX_VERSION_FILE":  {
                                                    "sources":  [
                                                                    "backend/config/settings.py"

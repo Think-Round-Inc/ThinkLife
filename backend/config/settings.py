@@ -109,6 +109,24 @@ class Settings(BaseSettings):
     confidence_threshold: float = 0.75
     max_validation_attempts: int = 5
 
+    # --- Brain workflow (US 1.1) -----------------------------------------------------
+    # See docs/workflows/README.md. Fallback lists are "provider:model" pairs,
+    # comma separated, tried once each after the main provider keeps failing.
+    workflow_fallback_providers: Optional[str] = None
+    # Per-agent override of workflow_fallback_providers. Add one field per
+    # agent that needs its own list (<agent>_fallback_providers).
+    zoe_fallback_providers: Optional[str] = None
+    workflow_llm_validation: bool = True  # False: no LLM judge, one LLM call per message
+    # memory | sqlite | none. Memory until something in production calls
+    # resume_execution: a SQLite file would keep failed runs' prompts on disk
+    # with nothing to resume them.
+    workflow_checkpointer: str = "memory"
+    workflow_checkpoint_path: Optional[str] = None  # None -> backend/data/workflow_checkpoints.sqlite3
+    workflow_keep_completed_checkpoints: bool = False
+    # Checkpoints of failed or interrupted runs older than this are deleted on
+    # startup (they hold the prompt, which can include user context). 0 keeps them.
+    workflow_checkpoint_max_age_hours: float = 24.0
+
     # --- App metadata -----------------------------------------------------
     app_version: str = "0.7.0"
     environment: str = "development"
