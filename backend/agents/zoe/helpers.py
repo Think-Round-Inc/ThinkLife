@@ -40,11 +40,24 @@ def create_user_context(
             safety_preferences={},
             healing_goals=[]
         )
-    
+    is_authenticated = bool(
+        user_context
+        and (
+            user_context.get("authenticated")
+            or user_context.get("is_authenticated")
+        )
+    )
+
+    roles = (
+        user_context.get("roles", [])
+        if is_authenticated and user_context
+        else []
+    )
     return UserContext(
         user_id=user_id,
         session_id=session_id,
-        is_authenticated=True,
+        is_authenticated=is_authenticated,
+        roles=roles,
         user_profile=user_profile,
         trauma_context=trauma_context
     )

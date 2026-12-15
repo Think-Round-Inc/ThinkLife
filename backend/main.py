@@ -30,7 +30,8 @@ warnings.filterwarnings("ignore", message="You are using a Python version.*past 
 
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 # Configure root logging (correlation-ID-aware) before anything else logs.
@@ -50,7 +51,9 @@ from agents.zoe import ZoeService
 from agents.zoe.tts_service import tts_service
 from middleware.keycloak_auth import KeycloakAuthMiddleware, get_user_context, extract_token_from_header, extract_token_from_cookie, get_user_id
 from middleware.validation_middleware import PayloadValidationMiddleware
+import asyncio
 from brain.guardrails import SessionManager
+from brain.guardrails.pii_detector import PIIDetector
 from plugins import get_plugin_registry, register_builtin_plugins
 from background import get_background_queue
 from evaluation import initialize_langfuse_client, flush_langfuse
@@ -85,6 +88,20 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(
             "Aborting startup due to missing required configuration: "
             + "; ".join(startup_problems)
+        )
+
+    # Initialize the shared PII analyzer before serving requests.
+    try:
+        await asyncio.to_thread(PIIDetector().warm_up)
+        logger.info("Shared PII analyzer initialized")
+    except Exception:
+        if settings.environment == "production":
+            raise RuntimeError(
+                "PII analyzer initialization failed during startup"
+            ) from None
+        logger.warning(
+            "PII analyzer warm-up failed; "
+            "request-time protection remains fail-closed"
         )
 
     # Brain Config
@@ -130,6 +147,63 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+@app.exception_handler(RequestValidationError)
+async def safe_request_validation_error(
+    request: Request,
+    exc: RequestValidationError,
+) -> JSONResponse:
+    """Return validation errors without exposing rejected request data."""
+    safe_locations = {
+        "body", "query", "path", "header", "cookie",
+        "message", "application", "user_context",
+        "metadata", "user_id", "session_id",
+        "ace_score", "avatar_mode", "test_tts",
+    }
+
+    safe_messages = {
+        "missing": "Field required",
+        "string_type": "Input should be a valid string",
+        "string_too_short": "String is too short",
+        "string_too_long": "String is too long",
+        "dict_type": "Input should be a valid dictionary",
+        "list_type": "Input should be a valid list",
+        "bool_type": "Input should be a valid boolean",
+        "int_type": "Input should be a valid integer",
+        "float_type": "Input should be a valid number",
+        "json_invalid": "Invalid JSON",
+        "value_error": "Invalid field value",
+    }
+
+    details = []
+
+    for error in exc.errors():
+        error_type = error.get("type")
+
+        if error_type not in safe_messages:
+            error_type = "value_error"
+
+        location = []
+
+        for part in error.get("loc", ()):
+            if isinstance(part, str) and part in safe_locations:
+                location.append(part)
+            elif type(part) is int:
+                location.append(part)
+            else:
+                location.append("[redacted]")
+
+        details.append({
+            "type": error_type,
+            "loc": location,
+            "msg": safe_messages[error_type],
+        })
+
+    return JSONResponse(
+        status_code=422,
+        content={"detail": details},
+    )
+
+
 # Middleware registration order matters: Starlette treats the LAST-added
 # middleware as the OUTERMOST layer (it sees the request first, the response
 # last). To get an effective request-time order of
@@ -151,12 +225,95 @@ app.add_middleware(
 
 
 # Models
+
+from pydantic import JsonValue
+
+
+def _validate_request_json_values(value):
+    """Reject non-finite numbers in request JSON values."""
+    import math
+
+    pending = [value]
+
+    while pending:
+        current = pending.pop()
+
+        if isinstance(current, dict):
+            pending.extend(current.values())
+        elif isinstance(current, list):
+            pending.extend(current)
+        elif isinstance(current, float):
+            if not math.isfinite(current):
+                raise ValueError(
+                    "Request numbers must be finite"
+                )
+
+    return value
+
+
+def _validate_request_user_context(value):
+    """Validate known client context fields without dropping extras."""
+    import math
+
+    if "ace_score" in value:
+        score = value["ace_score"]
+
+        if (
+            type(score) not in (int, float)
+            or not 0 <= score <= 10
+            or not math.isfinite(score)
+        ):
+            raise ValueError(
+                "ace_score must be a finite number from 0 to 10"
+            )
+
+    for field_name in ("avatar_mode", "test_tts"):
+        if (
+            field_name in value
+            and type(value[field_name]) is not bool
+        ):
+            raise ValueError(
+                f"{field_name} must be a boolean"
+            )
+
+    if "session_id" in value:
+        session_id = value["session_id"]
+
+        if (
+            session_id is not None
+            and not isinstance(session_id, str)
+        ):
+            raise ValueError(
+                "Context session_id must be a string or null"
+            )
+
+    return _validate_request_json_values(value)
+
+
 class APIBrainRequest(BaseModel):
-    message: str
+    message: str = Field(..., min_length=1, max_length=10000)
     application: str
-    user_context: Dict[str, Any] = {}
+    user_context: Dict[str, JsonValue] = Field(default_factory=dict)
     session_id: Optional[str] = None
-    metadata: Optional[Dict[str, Any]] = None
+    metadata: Optional[Dict[str, JsonValue]] = None
+
+    @field_validator("message")
+    @classmethod
+    def message_must_not_be_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("message must not be blank")
+        return v
+
+    @field_validator("user_context")
+    @classmethod
+    def validate_user_context(cls, value):
+        return _validate_request_user_context(value)
+
+    @field_validator("metadata")
+    @classmethod
+    def validate_metadata(cls, value):
+        return _validate_request_json_values(value)
+
 
 class APIBrainResponse(BaseModel):
     success: bool
@@ -185,8 +342,8 @@ class ChatMessageRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=10000)
     user_id: Optional[str] = None
     session_id: Optional[str] = None
-    user_context: Dict[str, Any] = {}
-    metadata: Optional[Dict[str, Any]] = None
+    user_context: Dict[str, JsonValue] = Field(default_factory=dict)
+    metadata: Optional[Dict[str, JsonValue]] = None
 
     @field_validator("message")
     @classmethod
@@ -195,6 +352,17 @@ class ChatMessageRequest(BaseModel):
         if not stripped:
             raise ValueError("message must not be blank")
         return v
+
+    @field_validator("user_context")
+    @classmethod
+    def validate_user_context(cls, value):
+        return _validate_request_user_context(value)
+
+    @field_validator("metadata")
+    @classmethod
+    def validate_metadata(cls, value):
+        return _validate_request_json_values(value)
+
 
 
 # Dependencies
@@ -205,6 +373,84 @@ def get_brain() -> CortexFlow:
 def get_zoe() -> ZoeService:
     if not zoe_service_instance: raise HTTPException(503, "Zoe not initialized")
     return zoe_service_instance
+
+
+def _build_trusted_user_context(
+    client_context: Optional[Dict[str, Any]],
+    http_request: Optional[Request] = None,
+) -> Dict[str, Any]:
+    """Build request context using only trusted authentication attributes."""
+    context = dict(client_context or {})
+
+    # Never accept authentication or authorization attributes
+    # supplied directly by the client.
+    for field in (
+        "roles",
+        "permissions",
+        "authenticated",
+        "is_authenticated",
+        "user_id",
+        "token",
+        "access_token",
+        "keycloak_token",
+        "email",
+        "name",
+    ):
+        context.pop(field, None)
+
+    trusted_context = (
+        get_user_context(http_request)
+        if http_request is not None
+        else {}
+    )
+
+    authenticated = (
+        http_request is not None
+        and getattr(http_request.state, "authenticated", False) is True
+        and isinstance(trusted_context, dict)
+        and trusted_context.get("authenticated") is True
+    )
+
+    if authenticated:
+        trusted_user_id = trusted_context.get("user_id")
+        token = getattr(http_request.state, "token", None)
+
+        if (
+            not isinstance(trusted_user_id, str)
+            or not trusted_user_id.strip()
+            or trusted_user_id == "anonymous"
+            or not isinstance(token, str)
+            or not token.strip()
+        ):
+            authenticated = False
+
+    if authenticated:
+        context.update(trusted_context)
+
+        roles = trusted_context.get("roles", [])
+        context["roles"] = (
+            list(roles)
+            if isinstance(roles, (list, tuple))
+            and all(
+                isinstance(role, str) and role.strip()
+                for role in roles
+            )
+            else []
+        )
+
+        context["user_id"] = trusted_user_id
+    else:
+        context["user_id"] = "anonymous"
+        context["roles"] = []
+        context["permissions"] = []
+
+    for field in ("token", "access_token", "keycloak_token"):
+        context.pop(field, None)
+
+    context["authenticated"] = authenticated
+    context["is_authenticated"] = authenticated
+
+    return context
 
 
 # Brain API
@@ -219,12 +465,16 @@ async def process_brain_request(
         if request.application not in valid_apps:
             raise HTTPException(400, f"Invalid app. Must be: {valid_apps}")
 
-        kc_context = get_user_context(http_request) if http_request else {}
-        token = extract_token_from_header(http_request) or extract_token_from_cookie(http_request) if http_request else None
-        
-        merged_context = {**request.user_context, **kc_context}
-        metadata = request.metadata or {}
-        if token: metadata["token"] = token
+        merged_context = _build_trusted_user_context(
+            request.user_context, http_request
+        )
+
+        metadata = dict(request.metadata or {})
+
+        # Authentication tokens must not originate from client metadata.
+        for field in ("token", "access_token", "keycloak_token"):
+            metadata.pop(field, None)
+
         
         data = {
             "id": request.session_id,
@@ -245,9 +495,11 @@ async def process_brain_request(
             timestamp=res.get("timestamp", datetime.now().isoformat()),
         )
 
-    except Exception as e:
+    except HTTPException:
+        raise
+    except Exception:
         logger.exception("Error processing Brain request")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Unable to process the request safely. Please try again later.")
 
 
 @app.get("/api/brain/health", response_model=HealthResponse)
@@ -337,13 +589,13 @@ async def zoe_chat_endpoint(
     http_request: Request = None
 ):
     try:
-        kc_context = get_user_context(http_request) if http_request else {}
-        kc_uid = get_user_id(http_request) if http_request else None
+        ctx = _build_trusted_user_context(
+            request.user_context, http_request
+        )
 
         msg = request.message
-        uid = kc_uid or request.user_id or "anonymous"
+        uid = ctx["user_id"]
         sid = request.session_id
-        ctx = {**request.user_context, **kc_context}
 
         if ctx.get("ace_score", 0) >= 4:
             raise HTTPException(403, "Chat restricted due to ACE score safety policy.")
@@ -359,9 +611,9 @@ async def zoe_chat_endpoint(
         return result
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         logger.exception("Zoe chat error")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Unable to process the request safely. Please try again later.")
 
 
 @app.post("/api/zoe/chat/stream")
@@ -397,12 +649,12 @@ async def zoe_chat_stream_endpoint(
     not a gap specific to this middleware. The generator below logs its own
     stream-level start/end/error separately for that reason.
     """
-    kc_context = get_user_context(http_request) if http_request else {}
-    kc_uid = get_user_id(http_request) if http_request else None
+    ctx = _build_trusted_user_context(
+        request.user_context, http_request
+    )
 
     msg = request.message
-    uid = kc_uid or request.user_id or "anonymous"
-    ctx = {**request.user_context, **kc_context}
+    uid = ctx["user_id"]
     # Resolve the session_id here (matching ZoeService.stream_message's own
     # fallback) rather than leaving it to be generated inside stream_message:
     # that generation happens deep inside a method we only iterate, with no
@@ -434,7 +686,27 @@ async def zoe_chat_stream_endpoint(
             # WorkflowEngine.stream_execution / brain/lifecycle.py before
             # this exception reached here.
             logger.exception(f"SSE stream failed for session={sid} after {chunk_count} chunk(s)")
-            yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
+            safe_error = "Unable to complete the response safely. Please try again later."
+
+            try:
+                from brain.guardrails.policy_validator import PolicyValidator
+
+                report = PolicyValidator().validate(safe_error)
+
+                if (
+                    report.is_safe is True
+                    and isinstance(report.final_output, str)
+                    and report.final_output == safe_error
+                ):
+                    safe_error = report.final_output
+                else:
+                    logger.warning("SSE error message did not pass policy validation")
+                    safe_error = "I'm unable to respond safely right now. Please try again later."
+            except Exception:
+                logger.warning("SSE error message validation failed")
+                safe_error = "I'm unable to respond safely right now. Please try again later."
+
+            yield f"data: {json.dumps({'type': 'error', 'error': safe_error})}\n\n"
 
     return StreamingResponse(
         event_stream(),
@@ -466,12 +738,19 @@ async def get_zoe_health(zoe: ZoeService = Depends(get_zoe)):
 
 # Legacy / App Endpoints
 @app.post("/api/chat")
-async def legacy_chat_endpoint(request: ChatMessageRequest, zoe: ZoeService = Depends(get_zoe)):
+async def legacy_chat_endpoint(
+    request: ChatMessageRequest,
+    zoe: ZoeService = Depends(get_zoe),
+    http_request: Request = None,
+):
     try:
+        ctx = _build_trusted_user_context(
+            request.user_context, http_request
+        )
+
         msg = request.message
-        uid = request.user_id or "anonymous"
+        uid = ctx["user_id"]
         sid = request.session_id
-        ctx = request.user_context
 
         if ctx.get("ace_score", 0) >= 4:
             return {"success": False, "error": "ACE score restriction", "restricted": True}
@@ -498,14 +777,23 @@ async def legacy_chat_endpoint(request: ChatMessageRequest, zoe: ZoeService = De
             "audio_data": audio,
             "timestamp": datetime.now().isoformat()
         }
-    except Exception as e:
+    except Exception:
         logger.exception("Legacy chat error")
-        return {"success": False, "error": str(e), "response": "Technical error"}
+        return {
+            "success": False,
+            "error": "Unable to process the request safely.",
+            "response": "Technical error"
+        }
 
 
 # Generic App Handlers
 @app.post("/api/{app_name}")
-async def generic_app_endpoint(app_name: str, request: ChatMessageRequest, brain: CortexFlow = Depends(get_brain)):
+async def generic_app_endpoint(
+    app_name: str,
+    request: ChatMessageRequest,
+    brain: CortexFlow = Depends(get_brain),
+    http_request: Request = None,
+):
     # Validate app_name against allowed list if needed, or let Brain handle it
     req = APIBrainRequest(
         message=request.message,
@@ -514,20 +802,40 @@ async def generic_app_endpoint(app_name: str, request: ChatMessageRequest, brain
         session_id=request.session_id,
         metadata=request.metadata or {}
     )
-    return await process_brain_request(req, brain)
+    return await process_brain_request(req, brain, http_request)
 
 # Explicit mappings for backward compatibility
 @app.post("/api/healing-rooms")
-async def healing_rooms(r: ChatMessageRequest, b: CortexFlow = Depends(get_brain)): return await generic_app_endpoint("healing-rooms", r, b)
+async def healing_rooms(
+    r: ChatMessageRequest,
+    b: CortexFlow = Depends(get_brain),
+    http_request: Request = None,
+):
+    return await generic_app_endpoint("healing-rooms", r, b, http_request)
 
 @app.post("/api/inside-our-ai")
-async def inside_ai(r: ChatMessageRequest, b: CortexFlow = Depends(get_brain)): return await generic_app_endpoint("inside-our-ai", r, b)
+async def inside_ai(
+    r: ChatMessageRequest,
+    b: CortexFlow = Depends(get_brain),
+    http_request: Request = None,
+):
+    return await generic_app_endpoint("inside-our-ai", r, b, http_request)
 
 @app.post("/api/compliance")
-async def compliance(r: ChatMessageRequest, b: CortexFlow = Depends(get_brain)): return await generic_app_endpoint("compliance", r, b)
+async def compliance(
+    r: ChatMessageRequest,
+    b: CortexFlow = Depends(get_brain),
+    http_request: Request = None,
+):
+    return await generic_app_endpoint("compliance", r, b, http_request)
 
 @app.post("/api/exterior-spaces")
-async def exterior(r: ChatMessageRequest, b: CortexFlow = Depends(get_brain)): return await generic_app_endpoint("exterior-spaces", r, b)
+async def exterior(
+    r: ChatMessageRequest,
+    b: CortexFlow = Depends(get_brain),
+    http_request: Request = None,
+):
+    return await generic_app_endpoint("exterior-spaces", r, b, http_request)
 
 
 @app.get("/healthz")

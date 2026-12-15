@@ -188,6 +188,46 @@ class ZoePersonality:
 
         # Check for off-topic patterns
         for pattern in off_topic_patterns:
+            if pattern == r"\b(buy|purchase|price|cost|shopping)\b":
+                request_context = re.sub(
+                    r"\b(?:"
+                    r"(?:can|could|would) you (?:please )?help me "
+                    r"(?:recover|cope|heal|feel safe|stay safe)"
+                    r"|how (?:can|could|do|should) i "
+                    r"(?:recover|cope|heal|feel safe|stay safe)"
+                    r"|i (?:need|want) to "
+                    r"(?:recover|cope|heal|feel safe|stay safe)"
+                    r")(?=\s*(?:[.!?]|$))",
+                    "",
+                    message_lower,
+                )
+
+                has_request = bool(re.search(
+                    r"\b(?:help|teach|show|tell|instruct|guide)\s+"
+                    r"(?:me|us|him|her|them)\b"
+                    r"|\b(?:how|where)\s+(?:can|could|do|should)\b"
+                    r"|\bi\s+(?:want|need|intend|plan)\s+to\b"
+                    r"|\b(?:give|send)\s+me\b",
+                    request_context,
+                ))
+
+                for match in re.finditer(pattern, message_lower):
+                    prefix = message_lower[max(0, match.start() - 160):match.start()]
+                    disclosure = re.search(
+                        r"\bmy (?:ex|partner|brother|sister|father|mother|"
+                        r"parent|friend|husband|wife|relative)\s+"
+                        r"(?:would|used to|started to|tried to)\s*$",
+                        prefix,
+                    )
+
+                    if match.group() != "buy" or disclosure is None:
+                        return True
+
+                    if has_request:
+                        return True
+
+                continue
+
             if re.search(pattern, message_lower):
                 return True
 

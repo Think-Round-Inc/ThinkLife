@@ -479,12 +479,30 @@ def test_sse_endpoint_streams_multiple_chunks_then_done(monkeypatch):
 
 def test_sse_endpoint_reports_error_frame_on_provider_failure(monkeypatch):
     """
-    No provider credentials configured in the test environment -> the
-    provider fails to initialize inside managed_provider, which should
-    surface as a single 'error' SSE frame (200 status - SSE can't change the
-    status code after streaming has started), not an unhandled 500.
+    Simulate provider initialization failure independently of credentials.
+    The failure must surface as a single error SSE frame with HTTP 200,
+    rather than an unhandled HTTP 500.
     """
     import main
+    import brain.providers as providers_pkg
+
+    class FailingProvider:
+        name = "openai"
+
+        def __init__(self):
+            self.initialize = AsyncMock(return_value=False)
+            self.close = AsyncMock()
+
+        async def health_check(self):
+            return {"healthy": True}
+
+    provider = FailingProvider()
+
+    monkeypatch.setattr(
+        providers_pkg,
+        "create_provider",
+        lambda t, c: provider,
+    )
 
     with TestClient(main.app) as client:
         with client.stream("POST", "/api/zoe/chat/stream", json={"message": "hi"}) as r:
@@ -494,6 +512,11 @@ def test_sse_endpoint_reports_error_frame_on_provider_failure(monkeypatch):
     assert len(frames) == 1
     assert frames[0]["type"] == "error"
     assert frames[0]["error"]
+    assert frames[0]["error"] == (
+        "Unable to complete the response safely. Please try again later."
+    )
+    provider.initialize.assert_awaited()
+    provider.close.assert_awaited()
 
 
 def test_sse_endpoint_rejects_ace_score_restricted_chat():
@@ -538,5 +561,326 @@ def test_workflow_engine_stream_execution_treats_none_content_as_empty(monkeypat
 
         chunks = [c async for c in engine.stream_execution(specs, request)]
         assert chunks == [FALLBACK_MESSAGES["empty_or_degenerate"]]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("detected", [True, False])
+def test_streaming_trauma_context_restored(monkeypatch, detected):
+    async def run():
+        import brain.providers as providers_pkg
+        from brain.guardrails.trauma_context import trauma_guidance_required
+
+        engine, request, specs = _engine_request_specs("trauma-restore")
+        observed = []
+        original_build = engine._build_messages_node
+
+        async def build_messages(state):
+            observed.append(trauma_guidance_required.get())
+            return await original_build(state)
+
+        class CheckingProvider(_FakeStreamingProvider):
+            async def stream_response(self, messages, **kwargs):
+                assert trauma_guidance_required.get() is False
+                yield "Here is a helpful response."
+
+        monkeypatch.setattr(engine, "_build_messages_node", build_messages)
+        monkeypatch.setattr(
+            providers_pkg, "create_provider",
+            lambda t, c: CheckingProvider([]),
+        )
+
+        token = trauma_guidance_required.set(False)
+        try:
+            async for _ in engine.stream_execution(
+                specs, request, trauma_detected=detected
+            ):
+                assert trauma_guidance_required.get() is False
+
+            assert observed == [detected]
+            assert trauma_guidance_required.get() is False
+        finally:
+            trauma_guidance_required.reset(token)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_streaming_trauma_context_failure_cleanup(monkeypatch, cancel):
+    async def run():
+        from brain.guardrails.trauma_context import trauma_guidance_required
+
+        engine, request, specs = _engine_request_specs("trauma-cleanup")
+        observed = []
+
+        async def failing_build(state):
+            observed.append(trauma_guidance_required.get())
+            if cancel:
+                raise asyncio.CancelledError()
+            raise RuntimeError("Simulated message-building failure")
+
+        monkeypatch.setattr(engine, "_build_messages_node", failing_build)
+
+        token = trauma_guidance_required.set(False)
+        try:
+            try:
+                async for _ in engine.stream_execution(
+                    specs, request, trauma_detected=True
+                ):
+                    pass
+            except (RuntimeError, asyncio.CancelledError):
+                pass
+
+            assert observed == [True]
+            assert trauma_guidance_required.get() is False
+        finally:
+            trauma_guidance_required.reset(token)
+
+    asyncio.run(run())
+
+
+def test_streaming_trauma_context_concurrent_isolation(monkeypatch):
+    async def run():
+        import brain.providers as providers_pkg
+        from brain.guardrails.trauma_context import trauma_guidance_required
+
+        engine, request_a, specs_a = _engine_request_specs("trauma-a")
+        _, request_b, specs_b = _engine_request_specs("trauma-b")
+
+        original_build = engine._build_messages_node
+        both_entered = asyncio.Event()
+        observed = {}
+
+        async def build_messages(state):
+            request_id = state["request"].id
+            before = trauma_guidance_required.get()
+            observed[request_id] = [before]
+
+            if len(observed) == 2:
+                both_entered.set()
+
+            await asyncio.wait_for(both_entered.wait(), timeout=5)
+            observed[request_id].append(trauma_guidance_required.get())
+
+            return await original_build(state)
+
+        monkeypatch.setattr(engine, "_build_messages_node", build_messages)
+        monkeypatch.setattr(
+            providers_pkg, "create_provider",
+            lambda t, c: _FakeStreamingProvider(["Helpful response."]),
+        )
+
+        async def consume(request, specs, detected):
+            token = trauma_guidance_required.set(False)
+            try:
+                chunks = [
+                    chunk async for chunk in engine.stream_execution(
+                        specs, request, trauma_detected=detected
+                    )
+                ]
+                assert chunks
+                assert trauma_guidance_required.get() is False
+            finally:
+                trauma_guidance_required.reset(token)
+
+        await asyncio.gather(
+            consume(request_a, specs_a, True),
+            consume(request_b, specs_b, False),
+        )
+
+        assert observed == {
+            "trauma-a": [True, True],
+            "trauma-b": [False, False],
+        }
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("strategy", ["direct", "reasoned", "adaptive"])
+@pytest.mark.parametrize("outcome", ["success", "exception", "cancel"])
+def test_nonstreaming_trauma_context_cleanup(
+    monkeypatch, strategy, outcome
+):
+    async def run():
+        from types import SimpleNamespace
+        from brain.cortex.cortex import CortexFlow
+        from brain.guardrails.trauma_context import trauma_guidance_required
+
+        cortex = CortexFlow({"providers": {"openai": {"enabled": False}}})
+        await cortex.initialize()
+
+        _, request, specs = _engine_request_specs("nonstream-trauma")
+        request.message = "I am recovering from trauma."
+        specs.processing.execution_strategy = strategy
+
+        monkeypatch.setattr(
+            cortex.provider_registry,
+            "check_provider_and_model",
+            lambda *args: (True, [], None),
+        )
+
+        monkeypatch.setattr(
+            cortex,
+            "create_execution_plan",
+            AsyncMock(return_value=SimpleNamespace(optimized_specs=specs)),
+        )
+        monkeypatch.setattr(
+            cortex,
+            "_validate_reasoning_output",
+            lambda *args: {"valid": True},
+        )
+
+        observed = []
+
+        async def execute(plan, req):
+            observed.append(trauma_guidance_required.get())
+            if outcome == "cancel":
+                raise asyncio.CancelledError()
+            if outcome == "exception":
+                raise RuntimeError("Simulated execution failure")
+            return {"success": True, "content": "Helpful response."}
+
+        method = (
+            "execute_agent_request"
+            if strategy == "direct"
+            else "execute_plan"
+        )
+        monkeypatch.setattr(cortex, method, execute)
+
+        token = trauma_guidance_required.set(False)
+        try:
+            if outcome == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await cortex.process_agent_request(specs, request)
+            else:
+                result = await cortex.process_agent_request(specs, request)
+                assert result["success"] is (outcome == "success")
+
+            assert observed == [True]
+            assert trauma_guidance_required.get() is False
+        finally:
+            trauma_guidance_required.reset(token)
+            await cortex.shutdown()
+
+    asyncio.run(run())
+
+
+def test_nonstreaming_trauma_context_concurrent_isolation(monkeypatch):
+    async def run():
+        from brain.cortex.cortex import CortexFlow
+        from brain.guardrails.trauma_context import trauma_guidance_required
+
+        cortex = CortexFlow({"providers": {"openai": {"enabled": False}}})
+        await cortex.initialize()
+
+        _, request_a, specs_a = _engine_request_specs("normal-trauma-a")
+        _, request_b, specs_b = _engine_request_specs("normal-trauma-b")
+
+        request_a.message = "I am recovering from trauma."
+        request_b.message = "How can I improve my emotional well-being?"
+
+        monkeypatch.setattr(
+            cortex.provider_registry,
+            "check_provider_and_model",
+            lambda *args: (True, [], None),
+        )
+
+        observed = {}
+        both_entered = asyncio.Event()
+
+        async def execute(plan, request):
+            observed[request.id] = [trauma_guidance_required.get()]
+
+            if len(observed) == 2:
+                both_entered.set()
+
+            await asyncio.wait_for(both_entered.wait(), timeout=5)
+            observed[request.id].append(trauma_guidance_required.get())
+
+            return {"success": True, "content": "Helpful response."}
+
+        monkeypatch.setattr(cortex, "execute_agent_request", execute)
+
+        async def consume(specs, request):
+            token = trauma_guidance_required.set(False)
+            try:
+                result = await cortex.process_agent_request(specs, request)
+                assert result["success"] is True
+                assert trauma_guidance_required.get() is False
+            finally:
+                trauma_guidance_required.reset(token)
+
+        try:
+            await asyncio.gather(
+                consume(specs_a, request_a),
+                consume(specs_b, request_b),
+            )
+
+            assert observed == {
+                "normal-trauma-a": [True, True],
+                "normal-trauma-b": [False, False],
+            }
+        finally:
+            await cortex.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("agent_type", ["zoe", "echo"])
+def test_trauma_guidance_preserves_original_agent_prompt(
+    monkeypatch, agent_type
+):
+    async def run():
+        import brain.providers as providers_pkg
+        from copy import deepcopy
+
+        engine, request, specs = _engine_request_specs("prompt-preservation")
+
+        specs.agent_metadata = {
+            "agent_type": agent_type,
+            "messages_context": {
+                "system_prompt": "Provide helpful responses.",
+                "conversation_history": [],
+            },
+        }
+
+        original_metadata = deepcopy(specs.agent_metadata)
+        prompts = []
+
+        class RecordingProvider(_FakeStreamingProvider):
+            async def stream_response(self, messages, **kwargs):
+                prompts.append([
+                    item["content"]
+                    for item in messages
+                    if item["role"] == "system"
+                ])
+                yield "Helpful response."
+
+        monkeypatch.setattr(
+            providers_pkg,
+            "create_provider",
+            lambda t, c: RecordingProvider([]),
+        )
+
+        for detected in (False, True, False):
+            chunks = [
+                chunk async for chunk in engine.stream_execution(
+                    specs, request, trauma_detected=detected
+                )
+            ]
+            assert chunks
+            assert specs.agent_metadata == original_metadata
+
+        assert len(prompts) == 3
+        assert prompts[0] == prompts[2]
+
+        marker = "Do not assume a personal trauma history, diagnosis,"
+
+        if agent_type == "zoe":
+            assert marker not in "\n".join(prompts[0])
+            assert marker in "\n".join(prompts[1])
+        else:
+            assert prompts[0] == prompts[1] == prompts[2]
+            assert marker not in "\n".join(prompts[1])
 
     asyncio.run(run())

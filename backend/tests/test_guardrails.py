@@ -132,10 +132,10 @@ def test_fallback_message_matches_blocking_policy(validator):
 # ---------------------------------------------------------------------------
 
 def test_hallucination_rate_computation(tracker):
-    tracker.observe(flagged=True, groundedness_score=0.1, agent_name="zoe")
-    tracker.observe(flagged=False, groundedness_score=0.9, agent_name="zoe")
-    tracker.observe(flagged=False, groundedness_score=0.95, agent_name="zoe")
-    tracker.observe(flagged=True, groundedness_score=0.2, agent_name="other_agent")
+    tracker.observe(status="flagged", groundedness_score=0.1, agent_name="zoe")
+    tracker.observe(status="unflagged", groundedness_score=0.9, agent_name="zoe")
+    tracker.observe(status="unflagged", groundedness_score=0.95, agent_name="zoe")
+    tracker.observe(status="flagged", groundedness_score=0.2, agent_name="other_agent")
 
     zoe_stats = tracker.hallucination_rate(agent_name="zoe")
     assert zoe_stats["total"] == 3
@@ -181,10 +181,10 @@ def test_validate_result_skips_when_already_an_error(validator):
 
 
 def test_hallucination_rate_time_window(tracker):
-    tracker.observe(flagged=True)
+    tracker.observe(status="flagged", agent_name=None)
     cutoff = time.time()
     time.sleep(0.05)
-    tracker.observe(flagged=False)
+    tracker.observe(status="unflagged", agent_name=None)
 
     recent = tracker.hallucination_rate(since_timestamp=cutoff)
     assert recent["total"] == 1

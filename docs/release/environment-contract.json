@@ -180,6 +180,15 @@
                                                            "backend/config/settings.py"
                                                        ]
                                        },
+                    "KEYCLOAK_AUDIENCE":  {
+                                              "required":  false,
+                                              "type":  "string",
+                                              "sources":  [
+                                                              "backend/brain/guardrails/session_manager.py",
+                                                              "backend/config/settings.py"
+                                                          ],
+                                              "default":  "thinklife-backend"
+                                          },
                     "KEYCLOAK_CLIENT_ID":  {
                                                "required":  false,
                                                "type":  "string",
