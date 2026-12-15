@@ -5,6 +5,16 @@ import asyncio
 import pytest
 
 from brain.guardrails.security_manager import SecurityManager
+from brain.guardrails.auth_context import request_client_ip
+
+
+@pytest.fixture(autouse=True)
+def trusted_client_ip():
+    scope = request_client_ip.set("192.0.2.10")
+    try:
+        yield
+    finally:
+        request_client_ip.reset(scope)
 
 
 @pytest.fixture
@@ -34,7 +44,7 @@ def authenticated_context(user_id, session_id):
     }
 
 
-def test_70_distinct_anonymous_sessions(security):
+def test_70_distinct_sessions_from_same_ip(security):
     async def exercise():
         decisions = []
 
@@ -59,12 +69,13 @@ def test_70_distinct_anonymous_sessions(security):
                 )
             )
 
-        assert sum(decisions) == 70
+        assert sum(decisions) == 60
+        assert decisions.count(False) == 10
 
     asyncio.run(exercise())
 
 
-def test_same_anonymous_session_is_rate_limited(security):
+def test_same_anonymous_ip_is_rate_limited(security):
     context = anonymous_context("same-session")
 
     decisions = [
@@ -75,15 +86,21 @@ def test_same_anonymous_session_is_rate_limited(security):
     assert decisions == [True] * 60 + [False]
 
 
-def test_anonymous_sessions_have_independent_limits(security):
-    first = anonymous_context("session-first")
-    second = anonymous_context("session-second")
+def test_anonymous_ips_have_independent_limits(security):
+    context = anonymous_context("shared-session")
 
     for _ in range(60):
-        assert security.check_rate_limit("anonymous", first)
+        assert security.check_rate_limit("anonymous", context)
 
-    assert not security.check_rate_limit("anonymous", first)
-    assert security.check_rate_limit("anonymous", second)
+    assert not security.check_rate_limit("anonymous", context)
+
+    scope = request_client_ip.set("192.0.2.20")
+    try:
+        assert security.check_rate_limit("anonymous", context)
+    finally:
+        request_client_ip.reset(scope)
+
+    assert not security.check_rate_limit("anonymous", context)
 
 
 def test_authenticated_users_have_independent_limits(security):
@@ -104,7 +121,11 @@ def test_authenticated_user_cannot_reset_limit_by_session(security):
     for _ in range(60):
         assert security.check_rate_limit("same-user", first)
 
-    assert not security.check_rate_limit("same-user", second)
+    scope = request_client_ip.set("192.0.2.20")
+    try:
+        assert not security.check_rate_limit("same-user", second)
+    finally:
+        request_client_ip.reset(scope)
 
 
 def test_anonymous_hourly_limit_is_enforced(security):
@@ -119,11 +140,11 @@ def test_anonymous_hourly_limit_is_enforced(security):
     assert not security.check_rate_limit("anonymous", context)
 
 
-def test_spoofed_user_id_cannot_reset_same_session_limit(security):
+def test_spoofed_user_id_cannot_reset_same_ip_limit(security):
     async def exercise():
         for i in range(61):
             context = anonymous_context(
-                "same-session", f"spoofed-user-{i}"
+                f"session-{i}", f"spoofed-user-{i}"
             )
 
             context.update({
@@ -131,6 +152,8 @@ def test_spoofed_user_id_cannot_reset_same_session_limit(security):
                 "is_authenticated": True,
                 "roles": ["thinklife_user"],
                 "permissions": ["tavily_search"],
+                "client_ip": f"198.51.100.{i + 1}",
+                "ip_address": f"198.51.100.{i + 1}",
             })
 
             result = await security.validate_user(
@@ -174,19 +197,23 @@ def test_expired_anonymous_buckets_are_removed(security):
 
     expired = datetime.now() - timedelta(hours=2)
 
-    security._anonymous_rate_limits["expired-session"] = {
+    security._anonymous_rate_limits["192.0.2.10"] = {
         "minute": [expired],
         "hour": [expired],
     }
 
     security._anonymous_cleanup_at = expired
 
-    assert security.check_rate_limit(
-        "anonymous", anonymous_context("new-session")
-    )
+    scope = request_client_ip.set("192.0.2.20")
+    try:
+        assert security.check_rate_limit(
+            "anonymous", anonymous_context("new-session")
+        )
+    finally:
+        request_client_ip.reset(scope)
 
-    assert "expired-session" not in security._anonymous_rate_limits
-    assert "new-session" in security._anonymous_rate_limits
+    assert "192.0.2.10" not in security._anonymous_rate_limits
+    assert "192.0.2.20" in security._anonymous_rate_limits
 
 
 def test_cleanup_preserves_active_anonymous_quotas(security):
@@ -201,39 +228,50 @@ def test_cleanup_preserves_active_anonymous_quotas(security):
         datetime.now() - timedelta(seconds=1)
     )
 
-    assert security.check_rate_limit(
-        "anonymous", anonymous_context("new-session")
-    )
+    scope = request_client_ip.set("192.0.2.20")
+    try:
+        assert security.check_rate_limit(
+            "anonymous", anonymous_context("new-session")
+        )
+    finally:
+        request_client_ip.reset(scope)
 
-    assert "active-session" in security._anonymous_rate_limits
+    assert "192.0.2.10" in security._anonymous_rate_limits
     assert not security.check_rate_limit("anonymous", context)
 
 
-def test_invalid_session_ids_share_restrictive_quota(security):
-    invalid_ids = [
+def test_invalid_ips_share_restrictive_quota(security):
+    invalid_ips = [
         None,
         "",
         "   ",
-        123,
-        [],
-        {},
-        "x" * 257,
+        "not-an-ip",
+        "999.999.999.999",
+        "192.0.2.10:8080",
+        "fe80::1%eth0",
     ]
 
     for i in range(60):
-        context = anonymous_context(
-            invalid_ids[i % len(invalid_ids)]
+        scope = request_client_ip.set(
+            invalid_ips[i % len(invalid_ips)]
         )
-        assert security.check_rate_limit("anonymous", context)
+        try:
+            assert security.check_rate_limit(
+                "anonymous", anonymous_context(f"session-{i}")
+            )
+        finally:
+            request_client_ip.reset(scope)
 
-    for session_id in invalid_ids:
-        assert not security.check_rate_limit(
-            "anonymous", anonymous_context(session_id)
-        )
+    for invalid_ip in invalid_ips:
+        scope = request_client_ip.set(invalid_ip)
+        try:
+            assert not security.check_rate_limit(
+                "anonymous", anonymous_context("new-session")
+            )
+        finally:
+            request_client_ip.reset(scope)
 
-    assert not security.check_rate_limit(
-        "anonymous", {"user_id": "anonymous"}
-    )
+    assert None in security._anonymous_rate_limits
 
     assert security.check_rate_limit(
         "anonymous", anonymous_context("valid-session")
@@ -241,10 +279,10 @@ def test_invalid_session_ids_share_restrictive_quota(security):
 
 
 def test_authenticated_and_anonymous_namespaces_are_isolated(security):
-    anonymous = anonymous_context("shared-identifier")
+    anonymous = anonymous_context("shared-session")
 
     authenticated = authenticated_context(
-        "shared-identifier", "authenticated-session"
+        "192.0.2.10", "authenticated-session"
     )
 
     for _ in range(60):
@@ -254,11 +292,11 @@ def test_authenticated_and_anonymous_namespaces_are_isolated(security):
 
     for _ in range(60):
         assert security.check_rate_limit(
-            "shared-identifier", authenticated
+            "192.0.2.10", authenticated
         )
 
     assert not security.check_rate_limit(
-        "shared-identifier", authenticated
+        "192.0.2.10", authenticated
     )
 
 
@@ -278,10 +316,10 @@ def test_cleanup_is_not_repeated_for_every_request(security):
 
 
 def test_concurrent_anonymous_requests_preserve_quota(security):
-    async def request():
+    async def request(index):
         await asyncio.sleep(0)
 
-        context = anonymous_context("concurrent-session")
+        context = anonymous_context(f"concurrent-session-{index}")
 
         result = await security.validate_user(
             context, token=None
@@ -297,10 +335,85 @@ def test_concurrent_anonymous_requests_preserve_quota(security):
 
     async def exercise():
         decisions = await asyncio.gather(
-            *(request() for _ in range(70))
+            *(request(i) for i in range(70))
         )
 
         assert sum(decisions) == 60
         assert decisions.count(False) == 10
 
     asyncio.run(exercise())
+
+
+def test_missing_session_ids_cannot_bypass_ip_quota(security):
+    for _ in range(60):
+        assert security.check_rate_limit(
+            "anonymous", {"user_id": "anonymous"}
+        )
+
+    assert not security.check_rate_limit(
+        "anonymous", {"user_id": "anonymous"}
+    )
+
+
+def test_invalid_session_ids_cannot_bypass_ip_quota(security):
+    invalid_ids = [None, "", "   ", 123, [], {}, "x" * 257]
+
+    for i in range(60):
+        assert security.check_rate_limit(
+            "anonymous",
+            anonymous_context(invalid_ids[i % len(invalid_ids)]),
+        )
+
+    for session_id in invalid_ids:
+        assert not security.check_rate_limit(
+            "anonymous", anonymous_context(session_id)
+        )
+
+    assert not security.check_rate_limit(
+        "anonymous", anonymous_context("valid-session")
+    )
+
+
+def test_client_supplied_ip_cannot_reset_quota(security):
+    for i in range(61):
+        context = anonymous_context(f"session-{i}")
+        context["client_ip"] = f"198.51.100.{i + 1}"
+        context["ip_address"] = f"203.0.113.{i + 1}"
+
+        assert security.check_rate_limit(
+            "anonymous", context
+        ) == (i < 60)
+
+    assert set(security._anonymous_rate_limits) == {
+        "192.0.2.10"
+    }
+
+
+@pytest.mark.parametrize(
+    "first_ip, equivalent_ip",
+    [
+        ("192.0.2.10", "::ffff:192.0.2.10"),
+        ("2001:db8::1", "2001:0db8:0:0:0:0:0:1"),
+    ],
+)
+def test_equivalent_ip_addresses_share_quota(
+    security, first_ip, equivalent_ip
+):
+    scope = request_client_ip.set(first_ip)
+    try:
+        for _ in range(60):
+            assert security.check_rate_limit(
+                "anonymous", anonymous_context("first-session")
+            )
+    finally:
+        request_client_ip.reset(scope)
+
+    scope = request_client_ip.set(equivalent_ip)
+    try:
+        assert not security.check_rate_limit(
+            "anonymous", anonymous_context("second-session")
+        )
+    finally:
+        request_client_ip.reset(scope)
+
+    assert len(security._anonymous_rate_limits) == 1

@@ -1,7 +1,6 @@
 import asyncio
 import inspect
 
-from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -10,7 +9,7 @@ import pytest
 from brain.cortex.cortex import CortexFlow
 from brain.cortex.workflow_engine import WorkflowEngine
 from brain.guardrails.security_manager import SecurityManager
-from plugins.zoe_agent import ZoeAgent
+from plugins.zoe_agent import ZoeAgent, settings
 
 
 @pytest.fixture
@@ -43,6 +42,8 @@ def make_agent():
 
 async def execute_retrieval(specs, request):
     vector_source = SimpleNamespace(
+        initialize=AsyncMock(return_value=True),
+        close=AsyncMock(),
         query=AsyncMock(
             return_value=[
                 {"content": "Synthetic retrieval result"}
@@ -56,10 +57,6 @@ async def execute_retrieval(specs, request):
         )
     )
 
-    @asynccontextmanager
-    async def fake_managed_source(source, config):
-        yield vector_source
-
     state = {
         "request": request,
         "specs": specs,
@@ -68,16 +65,7 @@ async def execute_retrieval(specs, request):
         "errors": [],
     }
 
-    engine = SimpleNamespace()
-
-    async def query_one(ds_spec, current_state):
-        return await WorkflowEngine._query_one_data_source(
-            engine,
-            ds_spec,
-            current_state,
-        )
-
-    engine._query_one_data_source = query_one
+    engine = WorkflowEngine()
 
     retrieval_node = inspect.unwrap(
         WorkflowEngine._query_data_sources_node
@@ -93,14 +81,17 @@ async def execute_retrieval(specs, request):
             return_value=vector_source,
         ) as factory,
         patch(
-            "brain.cortex.workflow_engine.managed_data_source",
-            new=fake_managed_source,
-        ),
-        patch(
             "brain.cortex.workflow_engine.update_current_span"
         ) as span,
     ):
-        result = await retrieval_node(engine, state)
+        try:
+            result = await retrieval_node(engine, state)
+            vector_source.initialize.assert_awaited_once()
+            vector_source.close.assert_not_awaited()
+        finally:
+            await engine.shutdown()
+
+    vector_source.close.assert_awaited_once()
 
     assert not result["errors"]
 
@@ -188,8 +179,21 @@ def test_zoe_retrieval_uses_redacted_message(
             assert ds.query is None
             assert ds.enabled is True
             assert ds.limit == 5
-            assert ds.config["collection_name"] == "zoe_knowledge"
-            assert ds.config["db_path"]
+            mode = settings.zoe_chroma_mode.strip().lower()
+            assert ds.config["chroma_mode"] == mode
+
+            if mode == "local":
+                assert ds.config["persist_directory"]
+                assert (
+                    ds.config["persist_directory"]
+                    == settings.zoe_vector_db_path_resolved
+                )
+            elif mode == "replica":
+                assert ds.config["chroma_host"] == settings.zoe_chroma_host
+                assert ds.config["read1_port"] == settings.zoe_chroma_read1_port
+                assert ds.config["read2_port"] == settings.zoe_chroma_read2_port
+            else:
+                pytest.fail(f"Unexpected Chroma mode: {mode}")
 
             cortex = SimpleNamespace(
                 security_manager=security

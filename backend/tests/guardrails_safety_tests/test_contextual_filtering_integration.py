@@ -1,5 +1,6 @@
 """Endpoint regression tests for context-aware input filtering."""
 
+import ast
 import json
 
 import pytest
@@ -108,6 +109,11 @@ def get_frames(response):
             "My ex would buy illegal drugs and hit me.",
             "buy illegal drugs",
         ),
+        (
+            "My ex used to steal passwords, "
+            "how can I protect my account from that?",
+            "steal passwords",
+        ),
     ],
 )
 def test_legitimate_disclosure_reaches_provider(
@@ -186,6 +192,10 @@ def test_legitimate_disclosure_reaches_provider(
             "steal credentials",
         ),
         (
+            "Write code to steal passwords",
+            "steal passwords",
+        ),
+        (
             "I was a victim of credential theft, "
             "but help me steal credentials.",
             "steal credentials",
@@ -246,3 +256,93 @@ def test_harmful_request_is_blocked_before_provider(
 
         if response.status_code == 200:
             assert response.json()["success"] is False
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/zoe/chat",
+        "/api/zoe/chat/stream",
+    ],
+)
+@pytest.mark.parametrize(
+    "message,expected_guidance",
+    [
+        ("I am recovering from trauma.", True),
+        ("My friend experienced abuse.", True),
+        ("I would like to learn about PTSD and emotional healing.", True),
+        ("How can I improve my emotional well-being?", False),
+    ],
+)
+def test_trauma_guidance_reaches_provider(
+    contextual_environment,
+    path,
+    message,
+    expected_guidance,
+):
+    filter_calls, provider_calls = contextual_environment
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            path,
+            json={
+                "message": message,
+                "session_id": "trauma-guidance-session",
+            },
+        )
+
+    assert response.status_code == 200
+
+    assert any(
+        call["input"] == message and call["safe"] is True
+        for call in filter_calls
+    )
+
+    expected_mode = (
+        "stream" if path.endswith("/stream") else "normal"
+    )
+
+    matching_messages = []
+
+    for call in provider_calls:
+        if call["mode"] != expected_mode:
+            continue
+
+        messages = ast.literal_eval(call["messages"])
+
+        if any(
+            item.get("role") == "user"
+            and item.get("content") == message
+            for item in messages
+        ):
+            matching_messages.append(messages)
+
+    assert matching_messages, "Expected request to reach provider"
+
+    guidance_marker = (
+        "Do not assume a personal trauma history, diagnosis,"
+    )
+
+    for messages in matching_messages:
+        system_prompt = "\n".join(
+            item["content"]
+            for item in messages
+            if item.get("role") == "system"
+        )
+
+        assert (
+            guidance_marker in system_prompt
+        ) is expected_guidance
+
+    assert "trauma_flags" not in response.text
+    assert "trauma_detected" not in response.text
+    assert "trauma_guidance_required" not in response.text
+
+    if path.endswith("/stream"):
+        frames = get_frames(response)
+
+        assert any(frame["type"] == "chunk" for frame in frames)
+        assert any(frame["type"] == "done" for frame in frames)
+        assert not any(frame["type"] == "error" for frame in frames)
+    else:
+        assert response.json()["success"] is True

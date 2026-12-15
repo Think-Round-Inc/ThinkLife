@@ -28,6 +28,7 @@ from evaluation import (
     get_evaluation_manager, CostEstimator, LatencyEstimator, get_latency_statistics,
     initialize_langfuse_client, is_langfuse_enabled, LANGFUSE_AVAILABLE
 )
+from brain.guardrails.trauma_context import trauma_guidance_required
 
 load_dotenv()
 
@@ -286,9 +287,13 @@ class CortexFlow:
             if not self.security_manager.check_rate_limit(request.user_context.user_id, ctx_dict):
                 raise PermissionError("Rate limit exceeded")
 
-            (await asyncio.to_thread(self._apply_input_guardrails,request))
+            trauma_detected = await asyncio.to_thread(
+                self._apply_input_guardrails, request
+            )
 
-            async for chunk in self.workflow_engine.stream_execution(agent_specs, request):
+            async for chunk in self.workflow_engine.stream_execution(
+                agent_specs, request, trauma_detected=trauma_detected
+            ):
                 yield chunk
 
             success = True
@@ -396,7 +401,9 @@ class CortexFlow:
                 return self._create_error_response("Rate limit exceeded", start_time)
             
             try:
-                (await asyncio.to_thread(self._apply_input_guardrails,request))
+                trauma_detected = await asyncio.to_thread(
+                    self._apply_input_guardrails, request
+                )
             except ValueError:
                 return self._create_error_response(
                     "Message could not be processed safely",
@@ -419,7 +426,11 @@ class CortexFlow:
                         start_time
                     )
                 
-                result = await self.execute_plan(plan, request)
+                trauma_scope = trauma_guidance_required.set(trauma_detected)
+                try:
+                    result = await self.execute_plan(plan, request)
+                finally:
+                    trauma_guidance_required.reset(trauma_scope)
             else:
                 logger.info("Executing directly (no reasoning)")
                 estimates = self._get_estimates(agent_specs)
@@ -432,7 +443,11 @@ class CortexFlow:
                     estimated_cost=estimates["cost"],
                     estimated_latency=estimates["latency"]
                 )
-                result = await self.execute_agent_request(plan, request)
+                trauma_scope = trauma_guidance_required.set(trauma_detected)
+                try:
+                    result = await self.execute_agent_request(plan, request)
+                finally:
+                    trauma_guidance_required.reset(trauma_scope)
             
             end_time = time.time()
             result["processing_time"] = end_time - start_time
@@ -862,7 +877,7 @@ class CortexFlow:
         return analytics
 
 
-    def _apply_input_guardrails(self, request: BrainRequest) -> None:
+    def _apply_input_guardrails(self, request: BrainRequest) -> bool:
         sanitized_message = self.security_manager.sanitize_input(
             request.message
         )
@@ -892,6 +907,7 @@ class CortexFlow:
             raise ValueError("Invalid message after content filtering")
 
         request.message = safe_message
+        return bool(content_check.get("trauma_detected", False))
 
     async def shutdown(self):
         logger.info("Shutting down CortexFlow...")

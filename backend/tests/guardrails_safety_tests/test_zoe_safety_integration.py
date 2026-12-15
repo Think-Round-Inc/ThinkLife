@@ -312,7 +312,7 @@ def test_processing_failure_fallback(
     ],
 )
 def test_exception_response_is_moderated(
-    service, error_response, expected, moderation
+    service, error_response, expected, moderation, caplog
 ):
     service.zoe_agent.process_request.side_effect = (
         RuntimeError(SECRET)
@@ -330,6 +330,11 @@ def test_exception_response_is_moderated(
     assert result["error"] == "An internal processing error occurred."
 
     assert_no_private_metadata(result)
+
+    assert "Error in ZoeService.process_message" in caplog.text
+    assert "Traceback" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert SECRET not in caplog.text
 
 
 def test_public_metadata_retains_safe_fields(service):

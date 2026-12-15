@@ -1,4 +1,4 @@
-"""Endpoint regression tests for anonymous session rate limits."""
+"""Endpoint regression tests for anonymous IP rate limits."""
 
 import json
 
@@ -147,12 +147,12 @@ def assert_denied(response, path):
         "/api/zoe/chat/stream",
     ],
 )
-def test_anonymous_sessions_have_independent_endpoint_quotas(
+def test_anonymous_ips_have_independent_endpoint_quotas(
     rate_environment, path
 ):
     decisions = rate_environment
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, client=("192.0.2.10", 50000)) as client:
         for _ in range(2):
             response = send_request(
                 client, path, "rate-session-a"
@@ -164,16 +164,37 @@ def test_anonymous_sessions_have_independent_endpoint_quotas(
         )
         assert_denied(denied, path)
 
-        independent = send_request(
+        rotated = send_request(
             client, path, "rate-session-b"
         )
-        assert_success(independent, path)
+        assert_denied(rotated, path)
 
-    assert len(decisions) == 4
+        other_client = TestClient(
+            main.app, client=("192.0.2.20", 50000)
+        )
+        try:
+            independent = send_request(
+                other_client, path, "rate-session-b"
+            )
+            assert_success(independent, path)
+
+            same_session = send_request(
+                other_client, path, "rate-session-a"
+            )
+            assert_success(same_session, path)
+
+            exhausted = send_request(
+                other_client, path, "rate-session-c"
+            )
+            assert_denied(exhausted, path)
+        finally:
+            other_client.close()
+
+    assert len(decisions) == 7
 
     assert [
         item["allowed"] for item in decisions
-    ] == [True, True, False, True]
+    ] == [True, True, False, False, True, True, False]
 
     assert [
         item["session_id"] for item in decisions
@@ -182,6 +203,9 @@ def test_anonymous_sessions_have_independent_endpoint_quotas(
         "rate-session-a",
         "rate-session-a",
         "rate-session-b",
+        "rate-session-b",
+        "rate-session-a",
+        "rate-session-c",
     ]
 
     assert all(
@@ -197,12 +221,12 @@ def test_anonymous_sessions_have_independent_endpoint_quotas(
         ("/api/zoe/chat/stream", "/api/zoe/chat"),
     ],
 )
-def test_normal_and_streaming_share_session_quota(
+def test_normal_and_streaming_share_ip_quota(
     rate_environment, first_path, second_path
 ):
     decisions = rate_environment
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, client=("192.0.2.10", 50000)) as client:
         first = send_request(
             client, first_path, "shared-rate-session"
         )
@@ -218,16 +242,37 @@ def test_normal_and_streaming_share_session_quota(
         )
         assert_denied(denied, second_path)
 
-        independent = send_request(
+        rotated = send_request(
             client, first_path, "independent-rate-session"
         )
-        assert_success(independent, first_path)
+        assert_denied(rotated, first_path)
 
-    assert len(decisions) == 4
+        other_client = TestClient(
+            main.app, client=("192.0.2.20", 50000)
+        )
+        try:
+            independent = send_request(
+                other_client, first_path, "independent-rate-session"
+            )
+            assert_success(independent, first_path)
+
+            same_session = send_request(
+                other_client, second_path, "shared-rate-session"
+            )
+            assert_success(same_session, second_path)
+
+            exhausted = send_request(
+                other_client, first_path, "another-rate-session"
+            )
+            assert_denied(exhausted, first_path)
+        finally:
+            other_client.close()
+
+    assert len(decisions) == 7
 
     assert [
         item["allowed"] for item in decisions
-    ] == [True, True, False, True]
+    ] == [True, True, False, False, True, True, False]
 
     assert all(
         item["manager"] is decisions[0]["manager"]
@@ -246,4 +291,7 @@ def test_normal_and_streaming_share_session_quota(
         "shared-rate-session",
         "shared-rate-session",
         "independent-rate-session",
+        "independent-rate-session",
+        "shared-rate-session",
+        "another-rate-session",
     ]

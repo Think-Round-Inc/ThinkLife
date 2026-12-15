@@ -53,6 +53,24 @@ class ZoeService:
         self.policy_validator = PolicyValidator()
         self.hallucination_tracker = HallucinationTracker()
     
+    @staticmethod
+    def _log_safe_exception(message: str, *args: Any) -> None:
+        """Log traceback frames without the original exception message."""
+        import sys
+
+        exc_type, _, traceback_obj = sys.exc_info()
+
+        if exc_type is None:
+            logger.error(message, *args)
+            return
+
+        safe_exception = RuntimeError(exc_type.__name__)
+        logger.error(
+            message,
+            *args,
+            exc_info=(RuntimeError, safe_exception, traceback_obj),
+        )
+
     def _record_hallucination_observation(
         self,
         reason="insufficient_evidence"
@@ -500,7 +518,7 @@ class ZoeService:
                 }
 
         except Exception:
-            logger.error("Error in ZoeService.process_message")
+            self._log_safe_exception("Error in ZoeService.process_message")
 
             try:
                 error_candidate = (

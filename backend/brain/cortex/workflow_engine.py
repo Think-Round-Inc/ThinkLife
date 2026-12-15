@@ -30,6 +30,7 @@ from ..guardrails.policy_validator import PolicyValidator
 from ..guardrails.rbac import get_rbac_manager
 from ..guardrails.security_manager import SecurityManager
 from evaluation import start_span, update_current_span, update_current_generation, score_current_trace, CostEstimator
+from brain.guardrails.trauma_context import trauma_guidance_required
 
 def _extract_usage_details(metadata: Dict[str, Any]) -> Optional[Dict[str, int]]:
     usage = (metadata or {}).get("usage") or {}
@@ -465,7 +466,9 @@ class WorkflowEngine:
             logger.warning("Workflow exception fallback validation failed")
             return "I'm unable to respond safely right now. Please try again later."
 
-    async def stream_execution(self, specs: Any, request: Any) -> AsyncGenerator[str, None]:
+    async def stream_execution(
+        self, specs: Any, request: Any, *, trauma_detected: bool = False
+    ) -> AsyncGenerator[str, None]:
         """
         Streaming counterpart to `execute_plan`.
 
@@ -502,7 +505,11 @@ class WorkflowEngine:
             state = await self._initialize_node(state)
             state = await self._query_data_sources_node(state)
             state = await self._execute_tools_node(state)
-            state = await self._build_messages_node(state)
+            trauma_scope = trauma_guidance_required.set(trauma_detected)
+            try:
+                state = await self._build_messages_node(state)
+            finally:
+                trauma_guidance_required.reset(trauma_scope)
 
             if not specs.provider:
                 raise ValueError("No provider specified")
@@ -871,6 +878,19 @@ class WorkflowEngine:
                 if user_info and not self._has_user_context_in_prompt(sys_prompt):
                     sys_prompt = self._enhance_prompt_with_user_info(sys_prompt, user_info)
                 
+                if (
+                    agent_meta.get("agent_type") == "zoe"
+                    and trauma_guidance_required.get()
+                ):
+                    sys_prompt += (
+                        "\n\nRespond to the user's actual context with care. "
+                        "Do not assume a personal trauma history, diagnosis, "
+                        "or immediate crisis from a mention alone. "
+                        "Distinguish past, third-party, educational, "
+                        "and current experiences. If the user describes "
+                        "immediate danger, prioritize safety and appropriate support."
+                    )
+
                 if sys_prompt:
                     messages.append({"role": "system", "content": sys_prompt})
                 

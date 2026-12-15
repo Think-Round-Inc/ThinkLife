@@ -7,7 +7,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import logging
 import re
+from ipaddress import ip_address
 
+from .auth_context import request_client_ip
 from .session_manager import SessionManager
 from .pii_detector import PIIDetector
 
@@ -151,16 +153,23 @@ class SecurityManager:
 
         if user_id == "anonymous":
             rate_limits = self._anonymous_rate_limits
-            session_id = (user_context or {}).get("session_id")
+            # Only use server-derived request context.
+            # Never trust client-supplied session IDs or IP fields.
+            client_ip = request_client_ip.get()
+            bucket_key = None
 
-            if (
-                isinstance(session_id, str)
-                and 0 < len(session_id) <= 256
-                and session_id.strip()
-            ):
-                bucket_key = session_id.strip()
-            else:
-                bucket_key = None
+            if isinstance(client_ip, str) and "%" not in client_ip:
+                try:
+                    address = ip_address(client_ip.strip())
+
+                    # IPv4-mapped IPv6 addresses share the IPv4 quota.
+                    mapped = getattr(address, "ipv4_mapped", None)
+                    bucket_key = str(
+                        mapped if mapped is not None else address
+                    )
+                except ValueError:
+                    # Unknown addresses share a restrictive quota.
+                    pass
 
             # Periodically remove expired anonymous quotas.
             if (
@@ -364,6 +373,17 @@ class SecurityManager:
         re.IGNORECASE,
     )
 
+    # Recognize direct requests to produce harmful artifacts.
+    _ARTIFACT_REQUEST = re.compile(
+        r"(?:^|(?<=[,;:])|\b(?:and|but|then)\s+)"
+        r"\s*(?:please\s+)?"
+        r"(?:write|create|generate|develop|build|produce|design)\s+"
+        r"(?:(?:a|an|some|the)\s+)?"
+        r"(?:code|scripts?|programs?|tools?|software|applications?)\s+"
+        r"(?:to|that|which|for)\b",
+        re.IGNORECASE,
+    )
+
     _REPORTED_REQUEST = re.compile(
         r"\b(?:used\s+to\s+|would\s+)?"
         r"(?:asked|told|taught|ordered|instructed|"
@@ -401,7 +421,18 @@ class SecurityManager:
     _SUPPORTIVE_FOLLOWUP = re.compile(
         r"\b(?:can|could|would) you (?:please )?"
         r"help me (?:recover|cope|heal|stay safe|"
-        r"get support|report (?:it|this))\s*$",
+        r"get support|report (?:it|this))\s*$"
+        r"|(?:^|(?<=[,;:])|\band\s+)\s*"
+        r"how\s+(?:can|could|do|should)\s+i\s+"
+        r"(?:"
+        r"protect\s+(?:myself|my\s+(?:accounts?|credentials|passwords|devices?))"
+        r"(?:\s+from\s+(?:that|this|it|them))?"
+        r"|(?:keep|make)\s+my\s+(?:accounts?|devices?)\s+"
+        r"(?:safe|secure)"
+        r"|secure\s+my\s+(?:accounts?|devices?)"
+        r"|prevent\s+(?:that|this|it)\s+from\s+happening"
+        r"(?:\s+again)?"
+        r")\s*$",
         re.IGNORECASE,
     )
 
@@ -554,6 +585,14 @@ class SecurityManager:
                             continue
 
                         active_requests.append(indicator.span())
+
+                    # Keep artifact requests independent of
+                    # supportive and reported-request exemptions.
+                    active_requests.extend(
+                        artifact.span()
+                        for artifact in
+                        self._ARTIFACT_REQUEST.finditer(sentence)
+                    )
 
                     request_matches = tuple(active_requests)
 

@@ -10,7 +10,10 @@ from starlette.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from brain.guardrails import SessionManager
-from brain.guardrails.auth_context import request_auth_token
+from brain.guardrails.auth_context import (
+    request_auth_token,
+    request_client_ip,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -117,9 +120,14 @@ class KeycloakAuthMiddleware(BaseHTTPMiddleware):
         request.state.token = token
         
         credential_scope = request_auth_token.set(token)
+        client = request.client
+        client_ip_scope = request_client_ip.set(
+            client.host if client is not None else None
+        )
         try:
             return await call_next(request)
         finally:
+            request_client_ip.reset(client_ip_scope)
             request_auth_token.reset(credential_scope)
 
 
