@@ -2,16 +2,16 @@ fastapi
 uvicorn[standard]
 pydantic
 pydantic-settings
+pandas
 python-dotenv
 openai
 langchain
 langchain-openai
-langchain-chroma
 langgraph>=0.6,<2
 langgraph-checkpoint-sqlite
 aiosqlite<0.22; python_version < "3.10"  # the Python 3.9 SQLite checkpoint saver needs Connection.is_alive
 aiosqlite; python_version >= "3.10"
-chromadb
+chromadb==1.5.9
 python-multipart
 anthropic
 httpx
@@ -23,6 +23,11 @@ tavily-python
 PyJWT
 cryptography
 requests
+
 # Fixes for Python 3.9 and LibreSSL environments
 urllib3<2.0.0
 importlib-metadata>=6.0.0
+
+# Epic 3: Hybrid retrieval and caching
+rank-bm25
+cachetools

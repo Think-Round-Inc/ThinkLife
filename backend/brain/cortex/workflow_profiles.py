@@ -45,6 +45,13 @@ BUILTIN_PROFILES: Dict[str, WorkflowProfile] = {
 }
 
 
+# Per-call timeout when the agent has a fallback model. Zoe's 12s leaves a hung
+# main model enough of her 30s budget for one fallback call. Without a
+# fallback there is nothing to save time for, so a slow but healthy reply
+# keeps the profile's full timeout.
+PROVIDER_TIMEOUT_WITH_FALLBACK: Dict[str, float] = {"zoe": 12.0}
+
+
 def parse_provider_list(raw: Optional[str], template: Optional[Any] = None) -> List[ProviderSpec]:
     """
     Parse "openrouter:openrouter/free,openai:gpt-4o-mini" into ProviderSpecs.
@@ -145,4 +152,7 @@ def resolve_workflow_profile(specs: Any) -> WorkflowProfile:
             p for p in profile.fallback_providers
             if (p.provider_type, p.model) != (getattr(primary, "provider_type", None), getattr(primary, "model", None))
         ]
+    if profile.fallback_providers and agent_type in PROVIDER_TIMEOUT_WITH_FALLBACK:
+        profile.provider_timeout_seconds = min(profile.provider_timeout_seconds,
+                                               PROVIDER_TIMEOUT_WITH_FALLBACK[agent_type])
     return profile

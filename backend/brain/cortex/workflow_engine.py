@@ -23,8 +23,8 @@ Failure handling (see docs/workflows/README.md for the full table):
   * anything unrecoverable ends in escalate: a safe message, status
     "escalated", and the reason in the response metadata
 
-Checkpointing: the graph is compiled with a checkpointer (SQLite by default,
-see workflow_checkpoint.py) and thread_id = execution_id, so a run that
+Checkpointing: the graph is compiled with a checkpointer (in memory by
+default, see workflow_checkpoint.py) and thread_id = execution_id, so a run that
 crashed or was cut off by the hard time cap can be resumed with
 resume_execution().
 
@@ -55,6 +55,7 @@ specs in the state dict (stream_execution and some tests do this).
 
 import asyncio
 import dataclasses
+import json
 import logging
 import operator
 import random
@@ -69,7 +70,7 @@ from typing import Any, Annotated, AsyncGenerator, Dict, List, Optional, TypedDi
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
-from ..lifecycle import DEFAULT_TOOL_TIMEOUT_SECONDS, managed_data_source, managed_provider
+from ..lifecycle import DEFAULT_TOOL_TIMEOUT_SECONDS, managed_provider
 from ..resilience import ResilientProvider, run_tool_with_retry
 from ..specs import WorkflowProfile, WorkflowStatus
 from . import workflow_settings
@@ -78,6 +79,7 @@ from .workflow_errors import (
     PolicyBlockedError,
     ProviderUnavailableError,
     TransientProviderError,
+    ProviderTimeoutError,
     classify_provider_error,
     failure_kind,
     is_retryable,
@@ -140,6 +142,9 @@ _ESCALATIONS_ANSWERED = {ESCALATION_POLICY_BLOCK, ESCALATION_QUALITY_EXHAUSTED}
 _LOW_CONFIDENCE_MESSAGE = "I'm not confident I can provide an accurate answer to that question right now."
 
 _MAX_TRACKED_EXECUTIONS = 500
+
+# How often a long-running server prunes old checkpoints (also done on startup)
+_PRUNE_INTERVAL_SECONDS = 3600.0
 
 # Stage names for the latency breakdown (Epic 4). Fallback models count as
 # llm_generation: it is still time spent waiting for an answer.
@@ -242,6 +247,17 @@ def _deadline_passed(state: WorkflowState) -> bool:
     return bool(deadline) and time.time() >= deadline
 
 
+def _retry_deadline(deadline: Optional[float], profile: WorkflowProfile, fallback_left: bool) -> Optional[float]:
+    """
+    Latest time a retry of the current model may start. With a fallback model
+    left, one call's worth of the budget is kept for it, so a model that keeps
+    failing slowly (e.g. a 504 after 10s) cannot spend the time the fallback needs.
+    """
+    if deadline and fallback_left:
+        return deadline - profile.provider_timeout_seconds
+    return deadline
+
+
 class WorkflowEngine:
     """LangGraph-based workflow orchestrator"""
 
@@ -256,6 +272,15 @@ class WorkflowEngine:
         self.executions: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self._executions_lock = asyncio.Lock()
         self._max_tracked_executions = _MAX_TRACKED_EXECUTIONS
+        self._last_prune = time.monotonic()
+        self._prune_task: Optional[asyncio.Task] = None
+        # Vector sources are opened once per retrieval config and reused (Epic 3)
+        self._vector_sources: Dict[str, Any] = {}
+        self._vector_source_lock = asyncio.Lock()
+        self._vector_failures: Dict[str, tuple] = {}
+        self._vector_failure_cooldown = 30.0
+        self._vector_sources_closing = False
+        self._vector_close_tasks: set = set()
         self._policy_validator = None
         self._initialized = False
         self._loop = None  # event loop the checkpoint store's connection belongs to
@@ -265,18 +290,26 @@ class WorkflowEngine:
 
     async def initialize(self):
         loop = asyncio.get_running_loop()
-        if self._initialized and (self._loop is loop or self._checkpoint_conn is None):
+        if self._initialized and self._loop is loop:
             return
         if self._initialized:
             # The shared engine is now used from a different event loop (tests
-            # that each run their own loop). The SQLite connection belongs to
-            # the old loop and cannot be used or closed from this one, so a
-            # new one is opened on the same file. (An in-memory store has no
-            # connection and is kept as it is.)
+            # and the evaluators each run their own loop). Vector sources and
+            # their lock belong to the old loop, so they are opened again.
+            self._vector_sources.clear()
+            self._vector_failures.clear()
+            self._vector_source_lock = asyncio.Lock()
+            if self._checkpoint_conn is None:
+                # An in-memory store has no connection and is kept as it is.
+                self._loop = loop
+                return
+            # The SQLite connection cannot be used or closed from this loop,
+            # so a new one is opened on the same file.
             logger.debug("Workflow engine moved to a new event loop; reopening its checkpoint store")
             self._checkpoint_conn = None
             self._graphs.clear()
         self._loop = loop
+        self._vector_sources_closing = False
         self.checkpointer, self._checkpoint_conn = await create_checkpointer(
             self._checkpointer_kind, self._checkpoint_path
         )
@@ -286,6 +319,7 @@ class WorkflowEngine:
             )
         except Exception:
             logger.exception("Could not prune old workflow checkpoints")
+        self._last_prune = time.monotonic()
         self.graph = self.get_graph(WorkflowProfile())
         self._initialized = True
         logger.info("Workflow Engine initialized (workflow v%s)", WORKFLOW_VERSION)
@@ -562,10 +596,24 @@ class WorkflowEngine:
             if last_error is not None and _deadline_passed(state):
                 break
             label = f"{spec.provider_type}:{getattr(spec, 'model', None) or 'default'}"
+
+            async def one_attempt(spec=spec, label=label):
+                try:
+                    return await asyncio.wait_for(
+                        self._buffer_reply(spec, messages), timeout=profile.provider_timeout_seconds
+                    )
+                except asyncio.TimeoutError:
+                    raise ProviderTimeoutError(
+                        f"{label} timed out after {profile.provider_timeout_seconds:g}s",
+                        provider=spec.provider_type, model=getattr(spec, "model", None),
+                    )
+
+            fallback_left = spec is primary and bool(profile.fallback_providers)
             try:
                 parts = await self._retry_transient(
-                    lambda spec=spec: self._buffer_reply(spec, messages),
-                    attempts=attempts, profile=profile, deadline=state.get("deadline"),
+                    one_attempt, attempts=attempts, profile=profile,
+                    deadline=_retry_deadline(state.get("deadline"), profile, fallback_left),
+                    retry_timeouts=not fallback_left,
                 )
                 return parts, label
             except asyncio.CancelledError:
@@ -592,7 +640,84 @@ class WorkflowEngine:
             else:
                 state[key] = value
 
+    async def _get_vector_source(self, source_config: Dict[str, Any], retrying: bool = False):
+        """
+        Initialize once per retrieval configuration and reuse across requests.
+        After a failed start, other requests wait out a cooldown; a request
+        retrying its own failed start (retrying=True) tries again at once.
+        """
+        from ..data_sources import create_vector_data_source, DataSourceConfig
+        from ..specs import DataSourceType
+
+        config = dict(source_config)
+        config.pop("filter", None)
+        key = json.dumps(config, sort_keys=True)
+        async with self._vector_source_lock:
+            if self._vector_sources_closing:
+                raise RuntimeError("Workflow vector sources are shutting down")
+            failure = None if retrying else self._vector_failures.get(key)
+            if failure is not None:
+                retry_at, unavailable = failure
+                if time.monotonic() < retry_at:
+                    if unavailable:
+                        return None
+                    raise RuntimeError("Vector source startup cooldown active")
+                self._vector_failures.pop(key, None)
+            if key not in self._vector_sources:
+                source = create_vector_data_source(DataSourceConfig(
+                    source_id="vector_db", source_type=DataSourceType.VECTOR_DB, config=config
+                ))
+                try:
+                    if not await source.initialize(config):
+                        if getattr(source, "_unavailable", False):
+                            await source.close()
+                            self._vector_failures[key] = (time.monotonic() + self._vector_failure_cooldown, True)
+                            return None
+                        raise RuntimeError("Vector source initialization failed; see retrieval logs")
+                except BaseException as exc:
+                    if isinstance(exc, Exception):
+                        self._vector_failures[key] = (time.monotonic() + self._vector_failure_cooldown, False)
+                    try:
+                        await source.close()
+                    except Exception:
+                        logger.exception("Failed to close partially initialized vector source")
+                    raise
+                self._vector_sources[key] = source
+            return self._vector_sources[key]
+
+    def _drop_vector_source(self, source: Any) -> None:
+        """
+        Forget a shared vector source after a query on it was cut off, so the
+        next request opens a fresh one instead of reusing a connection that
+        may be stuck. Closed in the background: this also
+        runs while the request is being cancelled.
+        """
+        for key, cached in list(self._vector_sources.items()):
+            if cached is not source:
+                continue
+            del self._vector_sources[key]
+
+            async def close():
+                try:
+                    await source.close()
+                except Exception:
+                    logger.exception("Failed to close vector source")
+
+            task = asyncio.ensure_future(close())
+            self._vector_close_tasks.add(task)
+            task.add_done_callback(self._vector_close_tasks.discard)
+
     async def shutdown(self):
+        # Application shutdown must drain active requests before closing shared sources.
+        async with self._vector_source_lock:
+            self._vector_sources_closing = True
+            for source in self._vector_sources.values():
+                try:
+                    await source.close()
+                except Exception:
+                    logger.exception("Failed to close vector source")
+            self._vector_sources.clear()
+            self._vector_failures.clear()
         if self._checkpoint_conn is not None:
             try:
                 await self._checkpoint_conn.close()
@@ -672,7 +797,30 @@ class WorkflowEngine:
         if not self._is_resumable(final_state):
             await self._delete_checkpoint(execution_id)
         await self._record_execution(execution_id, self._summary(final_state, resumable=result["metadata"]["resumable"]))
+        self._prune_if_due()
         return result
+
+    def _prune_if_due(self) -> None:
+        """
+        Prune old checkpoints at most once per _PRUNE_INTERVAL_SECONDS, in the
+        background, so a server that stays up for weeks does not keep failed
+        runs' prompts until its next restart.
+        """
+        if self.checkpointer is None or time.monotonic() - self._last_prune < _PRUNE_INTERVAL_SECONDS:
+            return
+        if self._prune_task is not None and not self._prune_task.done():
+            return
+        self._last_prune = time.monotonic()
+
+        async def prune():
+            try:
+                await prune_stale_checkpoints(
+                    self.checkpointer, workflow_settings.current().workflow_checkpoint_max_age_hours
+                )
+            except Exception:
+                logger.exception("Could not prune old workflow checkpoints")
+
+        self._prune_task = asyncio.create_task(prune())
 
     @staticmethod
     def _is_resumable(state: Dict[str, Any]) -> bool:
@@ -828,8 +976,8 @@ class WorkflowEngine:
     async def _query_data_sources_node(self, state: WorkflowState,
                                        runtime: Optional[Runtime[WorkflowContext]] = None) -> Dict[str, Any]:
         """
-        Queries the enabled data sources concurrently, each through
-        managed_data_source (always closed) and retrying transient errors with
+        Queries the enabled data sources concurrently, each through a vector
+        source shared across requests, retrying transient errors with
         the same backoff as call_provider. A source that still fails is
         recorded and the run continues without its context.
         """
@@ -842,8 +990,7 @@ class WorkflowEngine:
         query_texts: List[str] = []
 
         try:
-            from ..data_sources import get_data_source_registry, create_vector_data_source, DataSourceConfig
-            from ..specs import DataSourceType
+            from ..data_sources import get_data_source_registry
             registry = get_data_source_registry()
         except Exception as e:
             logger.exception("Data source setup failed")
@@ -856,14 +1003,25 @@ class WorkflowEngine:
         async def query_source(ds_spec, source_name, query_text):
             ds_config = ds_spec.config or {}
 
+            attempts = 0
+
             async def query_once():
-                config = DataSourceConfig(source_id="vector_db", source_type=DataSourceType.VECTOR_DB, config=ds_config)
-                async with managed_data_source(create_vector_data_source(config), ds_config) as source:
+                nonlocal attempts
+                attempts += 1
+                source = await self._get_vector_source(ds_config, retrying=attempts > 1)
+                if source is None:
+                    return {"source": source_name, "results": [], "count": 0}
+                try:
                     query_res = await source.query(
                         query=query_text,
                         context={"filter": ds_config.get("filter")},
                         k=ds_spec.limit or 5,
                     )
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    # Cut off mid-query: the connection may be stuck. (A query
+                    # that raised an error got an answer, so its source is kept.)
+                    self._drop_vector_source(source)
+                    raise
                 return {"source": source_name, "results": query_res, "count": len(query_res)}
 
             return await self._retry_transient(query_once, attempts=profile.data_source_retry_attempts, profile=profile)
@@ -1063,14 +1221,18 @@ class WorkflowEngine:
                     timeout=profile.provider_timeout_seconds,
                 )
             except asyncio.TimeoutError:
-                raise TransientProviderError(
+                raise ProviderTimeoutError(
                     f"{label} timed out after {profile.provider_timeout_seconds:g}s",
                     provider=spec.provider_type, model=spec.model,
                 )
 
+        next_fallback = (state.get("active_fallback") if state.get("active_fallback") is not None else -1) + 1
+        fallback_left = next_fallback < state.get("fallbacks_available", 0)
         try:
             response = await self._retry_transient(
-                one_attempt, attempts=profile.provider_retry_attempts, profile=profile, deadline=state.get("deadline")
+                one_attempt, attempts=profile.provider_retry_attempts, profile=profile,
+                deadline=_retry_deadline(state.get("deadline"), profile, fallback_left),
+                retry_timeouts=not fallback_left,
             )
         except Exception as exc:  # retries spent, not retryable, or a bug in a provider
             return self._provider_failure(state, exc, stage_t0)
@@ -1542,11 +1704,13 @@ If score >= 75, the response is acceptable. Below 75, it needs improvement."""
         return actual_cost_usd
 
     async def _retry_transient(self, fn, attempts: int, profile: WorkflowProfile,
-                               deadline: Optional[float] = None):
+                               deadline: Optional[float] = None, retry_timeouts: bool = True):
         """
         Call `fn` up to `attempts` times, retrying only transient errors, with
         exponential backoff (initial_interval, doubling, capped at
         max_interval, plus up to 25% jitter). No retry starts after `deadline`.
+        With retry_timeouts=False a hung call is not retried: the caller has a
+        fallback model, and a second hang would spend the time it needs.
         """
         delay = profile.retry_initial_interval
         for attempt in range(1, max(1, attempts) + 1):
@@ -1554,6 +1718,8 @@ If score >= 75, the response is acceptable. Below 75, it needs improvement."""
                 return await fn()
             except Exception as e:
                 if attempt >= attempts or not is_retryable(e):
+                    raise
+                if not retry_timeouts and isinstance(e, ProviderTimeoutError):
                     raise
                 wait = min(delay, profile.retry_max_interval)
                 if profile.retry_jitter:

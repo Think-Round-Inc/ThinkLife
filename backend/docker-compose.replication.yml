@@ -1,0 +1,28 @@
+services:
+
+  chroma-primary:
+    image: chromadb/chroma:1.5.9
+    container_name: zoe-chroma-primary
+    ports:
+      - "8020:8000"
+    volumes:
+      - ./replication_data/primary:/data
+    restart: unless-stopped
+
+  chroma-read-1:
+    image: chromadb/chroma:1.5.9
+    container_name: zoe-chroma-read-1
+    ports:
+      - "8022:8000"
+    volumes:
+      - ./replication_data/read1:/data
+    restart: unless-stopped
+
+  chroma-read-2:
+    image: chromadb/chroma:1.5.9
+    container_name: zoe-chroma-read-2
+    ports:
+      - "8023:8000"
+    volumes:
+      - ./replication_data/read2:/data
+    restart: unless-stopped

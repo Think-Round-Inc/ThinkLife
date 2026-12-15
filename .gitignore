@@ -82,6 +82,9 @@ logs/
 *.sqlite3-wal
 *.sqlite3-shm
 *.sqlite3-journal
+backend/chroma_db/
+backend/replication_data/
+index_version.txt.*
 
 # =========================
 # IDE / Editor

@@ -275,7 +275,7 @@ def test_managed_data_source_closes_when_initialize_fails():
     asyncio.run(run())
 
 
-def test_query_data_sources_node_closes_source_even_on_query_failure(monkeypatch):
+def test_query_data_sources_node_reuses_source_even_on_query_failure(monkeypatch):
     """
     Integration-level regression test hitting the actual
     WorkflowEngine._query_data_sources_node code path (not just the
@@ -317,9 +317,18 @@ def test_query_data_sources_node_closes_source_even_on_query_failure(monkeypatch
             }
 
             result_state = await cortex.workflow_engine._query_data_sources_node(state)
-            assert failing_source.close_calls == 1, "close() must run even though query() raised"
+            assert any("boom" in error for error in result_state["errors"])
+            assert failing_source.close_calls == 0
+            failing_source.raise_on_query = None
+            state["errors"] = []
+            result_state = await cortex.workflow_engine._query_data_sources_node(state)
+            assert not result_state["errors"]
+            assert result_state["data_source_results"][0]["results"] == [{"content": "result"}]
+            assert failing_source.initialize_calls == 1
+            assert failing_source.close_calls == 0
         finally:
             await cortex.shutdown()
+        assert failing_source.close_calls == 1
 
     asyncio.run(run())
 
@@ -363,5 +372,57 @@ def test_execute_tools_node_no_longer_a_placeholder():
             assert "error" in tool_results[0]
         finally:
             await cortex.shutdown()
+
+    asyncio.run(run())
+
+def test_workflow_shutdown_closes_shared_sources(monkeypatch):
+    from brain.cortex.workflow_engine import WorkflowEngine
+    import brain.data_sources as sources
+
+    async def run():
+        engine = WorkflowEngine()
+        first, second = FakeDataSource(), FakeDataSource()
+        pending = iter([first, second])
+        monkeypatch.setattr(sources, "create_vector_data_source", lambda config: next(pending))
+        assert await engine._get_vector_source({"k": 1}) is first
+        assert await engine._get_vector_source({"k": 1}) is first
+        assert await engine._get_vector_source({"k": 2}) is second
+        await engine.shutdown()
+        assert first.close_calls == second.close_calls == 1
+        assert not engine._vector_sources
+        assert not engine._vector_failures
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_vector_startup_cooldown(monkeypatch, unavailable):
+    import brain.cortex.workflow_engine as workflow
+    import brain.data_sources as sources
+    from types import SimpleNamespace
+
+    async def run():
+        engine = workflow.WorkflowEngine()
+        clock = [100.0]
+        monkeypatch.setattr(workflow, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        failed, ready = FakeDataSource(init_ok=False), FakeDataSource()
+        failed._unavailable = unavailable
+        pending = iter([failed, ready])
+        monkeypatch.setattr(sources, "create_vector_data_source", lambda config: next(pending))
+        try:
+            for _ in range(2):
+                if unavailable:
+                    assert await engine._get_vector_source({}) is None
+                else:
+                    with pytest.raises(RuntimeError):
+                        await engine._get_vector_source({})
+            assert failed.initialize_calls == failed.close_calls == 1
+            assert ready.initialize_calls == 0
+            clock[0] += 31
+            assert await engine._get_vector_source({}) is ready
+            assert ready.initialize_calls == 1
+        finally:
+            await engine.shutdown()
+        assert not engine._vector_failures
 
     asyncio.run(run())

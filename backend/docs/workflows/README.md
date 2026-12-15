@@ -75,10 +75,10 @@ All settings are fields of `config.settings.Settings` (read from the environment
 | `PROVIDER_RETRY_MAX_ATTEMPTS`, `PROVIDER_RETRY_BASE_DELAY_SECONDS`, `PROVIDER_RETRY_MAX_DELAY_SECONDS` | `3`, `0.5`, `8` | When set, replace the profile's provider retry count and backoff (see "One retry layer") |
 | `MAX_CONCURRENT_PROVIDER_CALLS` | `10` | Size of the engine's `provider_semaphore` |
 | `WORKFLOW_LLM_VALIDATION` | `true` | `false` turns off the LLM judge: one LLM call per message instead of two |
-| `WORKFLOW_CHECKPOINTER` | `sqlite` | `sqlite`, `memory`, or `none` |
-| `WORKFLOW_CHECKPOINT_PATH` | `backend/data/workflow_checkpoints.sqlite3` | SQLite checkpoint file (git-ignored) |
+| `WORKFLOW_CHECKPOINTER` | `memory` | `memory`, `sqlite`, or `none`. Nothing in production resumes runs yet, so the default keeps checkpoints in memory instead of writing failed runs' prompts to disk |
+| `WORKFLOW_CHECKPOINT_PATH` | `backend/data/workflow_checkpoints.sqlite3` | SQLite checkpoint file (git-ignored), used when `WORKFLOW_CHECKPOINTER=sqlite` |
 | `WORKFLOW_KEEP_COMPLETED_CHECKPOINTS` | `false` | Keep checkpoints of finished runs for debugging |
-| `WORKFLOW_CHECKPOINT_MAX_AGE_HOURS` | `24` | Checkpoints older than this are deleted when the engine starts; `0` keeps them forever |
+| `WORKFLOW_CHECKPOINT_MAX_AGE_HOURS` | `24` | Checkpoints older than this are deleted when the engine starts and then at most hourly; `0` keeps them forever |
 
 ## One retry layer
 
@@ -86,18 +86,20 @@ Provider calls are retried in one place: the workflow's `call_provider` node, wh
 
 - `create_provider` wraps every provider in `ResilientProvider` (US 5.2). The workflow sets that wrapper's retry policy to a single attempt, so a failing provider is called `provider_retry_attempts` times in total, not that number times three.
 - The wrapper's circuit breaker stays on. When it is open, the workflow does not retry and goes straight to the fallback models.
+- Circuit breakers are kept per provider type, not per model. A fallback on the same provider as the main model (for example both on OpenRouter) shares its breaker, so when the main model's circuit opens, that fallback is skipped too. Put at least one fallback on a different provider.
+- A call that times out (the model hung) is not retried when a fallback model is left: the workflow goes straight to the fallback, so a hang cannot use up the time the fallback needs. Fast failures (429, 5xx) are still retried. For the same reason, Zoe's per-call timeout drops to 12s when she has a fallback model (`PROVIDER_TIMEOUT_WITH_FALLBACK` in `workflow_profiles.py`). Without one she keeps the full 30s, so a slow but healthy reply is not cut off. Retries of a model that keeps failing slowly (for example a 504 after 10s) also stop early enough to leave one call's worth of time for the fallback.
 - The provider SDKs' own retries are turned off (`max_retries=0`).
 - Data sources are retried by the workflow; tools use `run_tool_with_retry` from US 5.2.
 
 ## Shared setup with US 5.1/5.2
 
 - Every provider call, in `call_provider`, `fallback_provider`, the judge and streaming, holds the engine's `provider_semaphore` and opens the provider with `managed_provider`, so the client is always closed.
-- Data sources are opened with `managed_data_source`.
+- Vector data sources are opened once per configuration and shared across requests (Epic 3); `shutdown()` closes them. A query that hangs and is cut off drops its shared source, so the next request opens a fresh connection instead of reusing a stuck one. A query that returns an error keeps it.
 - The final answer goes through `PolicyValidator.validate_result` (schema, then policy), as `CortexFlow` did before. When `check_safety` blocked the answer, `metadata.guardrails` reports the failed policies.
 
 ## Streaming
 
-`WorkflowEngine.stream_execution(specs, request)` backs `POST /api/zoe/chat/stream`. It runs the same data-source, tool and prompt steps as the graph, then buffers the model's reply, retrying transient errors and trying the fallback models like `call_provider` does. The whole reply is checked by `PolicyValidator` before the first chunk is sent; a blocked reply is replaced by the policy's message. The run is recorded in `engine.executions` with `mode: "stream"`. Streaming has no quality retry loop and no checkpoint.
+`WorkflowEngine.stream_execution(specs, request)` backs `POST /api/zoe/chat/stream`. It runs the same data-source, tool and prompt steps as the graph, then buffers the model's reply, retrying transient errors and trying the fallback models like `call_provider` does. Each attempt is bounded by the profile's `provider_timeout_seconds`, so a hung stream counts as a timeout and moves on to the fallback. The whole reply is checked by `PolicyValidator` before the first chunk is sent; a blocked reply is replaced by the policy's message. The run is recorded in `engine.executions` with `mode: "stream"`. Streaming has no quality retry loop and no checkpoint.
 
 Tests: `tests/test_streaming.py`, `tests/test_workflow_shared_setup.py`.
 
@@ -106,7 +108,7 @@ Tests: `tests/test_streaming.py`, `tests/test_workflow_shared_setup.py`.
 The graph is compiled with a checkpointer and `thread_id` = execution id, so LangGraph saves the state after every step.
 
 - A run that **fails** (bug, crash) or is stopped by the hard time cap keeps its checkpoint; the response has `metadata.resumable: true`. Resume it with `CortexFlow.resume_execution(execution_id, agent_specs, request)`. Steps that already finished are not re-run.
-- Kept checkpoints are deleted when the engine starts once they are older than `WORKFLOW_CHECKPOINT_MAX_AGE_HOURS` (default 24), so failed runs don't pile up. `prune_stale_checkpoints()` in `workflow_checkpoint.py` can also be called directly.
+- Kept checkpoints older than `WORKFLOW_CHECKPOINT_MAX_AGE_HOURS` (default 24) are deleted when the engine starts, and again at most once an hour after a run finishes, so failed runs don't pile up on a server that stays up. `prune_stale_checkpoints()` in `workflow_checkpoint.py` can also be called directly.
 - A run that **finishes** (completed or escalated) deletes its checkpoint, because the state holds the prompt, which includes user context such as the ACE score.
 - The live request and agent specs are passed as LangGraph runtime context, not state, so they are never written to the checkpoint store.
 - `CortexFlow.get_execution(execution_id)` returns a summary of a recent run without message content.
@@ -152,6 +154,6 @@ Tests: `tests/test_workflow_observability.py`.
 
 | Version | Change |
 | --- | --- |
-| 1.2.0 | Synced with US 5.1/5.2: settings from `config.settings`; one retry layer, with an open circuit breaker going straight to the fallback; `provider_semaphore` and `managed_provider` on every provider call; real tool execution and concurrent data sources; `stream_execution`; output schema and policy check on the final answer. Runs stopped by the hard time cap are now resumable, and old checkpoints are pruned on startup. |
+| 1.2.0 | Synced with US 5.1/5.2: settings from `config.settings`; one retry layer, with an open circuit breaker going straight to the fallback; `provider_semaphore` and `managed_provider` on every provider call; real tool execution and concurrent data sources; `stream_execution`; output schema and policy check on the final answer. Runs stopped by the hard time cap are now resumable, and old checkpoints are pruned on startup and hourly. Checkpoints are kept in memory by default. A hung provider call goes straight to the fallback instead of being retried, streaming calls have a per-call timeout, and Zoe's per-call timeout is 12s when she has a fallback model. |
 | 1.1.0 | US 1.1: typed state with reducers; data sources and tools in parallel; per-agent profiles; checkpointing and resume; transient-error retries with backoff; fallback provider; policy check node; escalation node; agent message router; generated diagrams. Fixes: retries now respect the agent's `max_iterations` (was a fixed 5); a failed LLM judge no longer replaces good answers with the fallback message; retries on Zoe's prompt path now include the validator's feedback. |
 | 1.0 | Linear graph: data sources → tools → messages → provider → validate, with a quality retry loop. |

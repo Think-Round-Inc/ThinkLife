@@ -37,6 +37,10 @@ class TransientProviderError(WorkflowError):
     kind = "provider_transient"
 
 
+class ProviderTimeoutError(TransientProviderError):
+    """One provider call ran past provider_timeout_seconds (the model hung)."""
+
+
 class ProviderUnavailableError(WorkflowError):
     """Provider could not be created or initialised (missing key, bad model, missing SDK)."""
 

@@ -7,8 +7,9 @@ crash in a node) it can be resumed from its last finished step instead of
 starting over.
 
 Settings (config/settings.py):
-    WORKFLOW_CHECKPOINTER   sqlite (default, backend/data/workflow_checkpoints.sqlite3,
-                            survives restarts) | memory (in-process; tests) | none
+    WORKFLOW_CHECKPOINTER   memory (default, in-process) | sqlite
+                            (backend/data/workflow_checkpoints.sqlite3, survives
+                            restarts) | none
     WORKFLOW_CHECKPOINT_PATH            overrides the SQLite file location
     WORKFLOW_KEEP_COMPLETED_CHECKPOINTS keep checkpoints of finished runs
     WORKFLOW_CHECKPOINT_MAX_AGE_HOURS   delete older checkpoints on startup
@@ -16,7 +17,8 @@ Settings (config/settings.py):
 Privacy: Zoe's prompt carries user context (e.g. ACE score) and `messages` is
 part of the state. Checkpoints of finished runs are deleted at once; those of
 failed or interrupted runs are kept so the run can be resumed, and deleted on
-startup once older than WORKFLOW_CHECKPOINT_MAX_AGE_HOURS (default 24).
+startup and then hourly once older than WORKFLOW_CHECKPOINT_MAX_AGE_HOURS
+(default 24).
 The file is git-ignored (*.sqlite3).
 """
 
@@ -43,7 +45,7 @@ async def create_checkpointer(kind: Optional[str] = None, path: Optional[str] = 
     Falls back to the in-memory saver if the SQLite saver is not installed.
     """
     cfg = workflow_settings.current()
-    kind = (kind or cfg.workflow_checkpointer or "sqlite").strip().lower()
+    kind = (kind or cfg.workflow_checkpointer or "memory").strip().lower()
 
     if kind in {"none", "off", "false", "0"}:
         logger.info("Workflow checkpointing disabled")

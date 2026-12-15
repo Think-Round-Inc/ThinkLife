@@ -32,7 +32,7 @@ Compared with `staging` (`a08a09a`, after #92 and #94). All paths are under `bac
 | --- | --- | --- |
 | `brain/cortex/workflow_engine.py` | Changed | The standard graph: typed state with reducers, parallel branches, routing, retries, fallback, safety, escalation, resume, diagram export. Keeps Epic 4 latency, cost and tracing and #92's semaphore, lifecycle helpers, tool execution, output check and `stream_execution`. |
 | `brain/cortex/workflow_profiles.py` | New | Built-in per-agent profiles and how a profile is resolved (built-in, then the agent's `ProcessingSpec`, then settings). |
-| `brain/cortex/workflow_checkpoint.py` | New | Creates the checkpoint store (`sqlite` by default, `memory`, or `none`) and prunes old checkpoints. |
+| `brain/cortex/workflow_checkpoint.py` | New | Creates the checkpoint store (`memory` by default, `sqlite`, or `none`) and prunes old checkpoints. |
 | `brain/cortex/workflow_settings.py` | New | One function the workflow uses to read `config.settings`, so tests can supply fresh settings. |
 | `config/settings.py` | Changed | Adds the `WORKFLOW_*` and `ZOE_FALLBACK_PROVIDERS` fields. |
 | `docs/release/environment-contract.json` (repo root) | Changed | Lists the new settings for the release check. |
@@ -143,8 +143,8 @@ FUNCTION dispatch(message, user_context):
   * `aiosqlite` — 0.22.1
 * Python: 3.10 through 3.13. The `langfuse>=3.11` pin already on `staging` needs 3.10 or later.
 * Settings (all optional, fields of `config.settings.Settings`, listed in `docs/release/environment-contract.json`): `WORKFLOW_FALLBACK_PROVIDERS`, `ZOE_FALLBACK_PROVIDERS`, `WORKFLOW_LLM_VALIDATION`, `WORKFLOW_CHECKPOINTER`, `WORKFLOW_CHECKPOINT_PATH`, `WORKFLOW_KEEP_COMPLETED_CHECKPOINTS`, `WORKFLOW_CHECKPOINT_MAX_AGE_HOURS`. The workflow also reads the existing `CONFIDENCE_THRESHOLD`, `MAX_VALIDATION_ATTEMPTS`, `MAX_CONCURRENT_PROVIDER_CALLS`, `PROVIDER_RETRY_*` and provider API keys.
-* Config flags: `WORKFLOW_CHECKPOINTER=sqlite`, `WORKFLOW_LLM_VALIDATION=true`, `WORKFLOW_KEEP_COMPLETED_CHECKPOINTS=false`, `WORKFLOW_CHECKPOINT_MAX_AGE_HOURS=24`; no fallback models unless configured
-* Migrations or seed data: None. The SQLite checkpoint file is created on first run at `backend/data/workflow_checkpoints.sqlite3` and is git-ignored.
+* Config flags: `WORKFLOW_CHECKPOINTER=memory`, `WORKFLOW_LLM_VALIDATION=true`, `WORKFLOW_KEEP_COMPLETED_CHECKPOINTS=false`, `WORKFLOW_CHECKPOINT_MAX_AGE_HOURS=24`; no fallback models unless configured
+* Migrations or seed data: None. With `WORKFLOW_CHECKPOINTER=sqlite`, the checkpoint file is created on first run at `backend/data/workflow_checkpoints.sqlite3` and is git-ignored.
 
 ## How to run
 
